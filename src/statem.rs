@@ -22,6 +22,7 @@ use crate::actor::context::ActorContext;
 use crate::actor::handle::ActorHandle;
 use crate::actor::incarnation::{StatusRx, StopLane};
 use crate::actor::panic::{catch_sync, discard, send_contained, AnswerHold};
+use crate::actor::sys_state::kind_safely;
 use crate::actor::Actor;
 use crate::error::{ActorError, ActorResult, AskError, SendError, StopError, TrySendError};
 use crate::system::{read_status, wait_final_reason};
@@ -43,6 +44,24 @@ pub trait StateMachine: Sized + Send + 'static {
     type Reply: Send + 'static;
     /// The name of a generic time-out.
     type TimerName: Clone + Eq + Hash + Send + 'static;
+
+    /// Names the kind of an event (a cast, an inserted event or the event of
+    /// a time-out) for the `TurnFinished` event of the turn that handles it
+    /// and, when that turn's failure ends the machine, for the `ActorEnded`
+    /// event and the crash report, and while that turn runs for its row of a
+    /// system snapshot and a `TurnStuck` report, as [`Actor::MESSAGE_KIND`]
+    /// does for an actor;
+    /// the `sys` log's entry of an event the machine takes from its own queue
+    /// (a retried, inserted or zero-length time-out event) reads `"step"`. The default is `None`; an
+    /// event of a machine that names none reads as the variant it arrived in
+    /// (`"cast"`, `"internal"`, `"event_timeout"`, `"state_timeout"`,
+    /// `"timeout"`) once [`Self::CALL_KIND`] is set.
+    const EVENT_KIND: Option<fn(&Self::Event) -> &'static str> = None;
+
+    /// Names the kind of a call's request, as [`Self::EVENT_KIND`] does for
+    /// an event; a call of a machine that names none reads as `"call"` once
+    /// [`Self::EVENT_KIND`] is set. The default is `None`.
+    const CALL_KIND: Option<fn(&Self::Call) -> &'static str> = None;
 
     /// Runs once before the first event, as the actor's start gate: an `Err` means
     /// the machine never starts. The state is the one given to
@@ -1202,6 +1221,19 @@ impl<M: StateMachine> Actor for StatemActor<M> {
     type Message = StatemMessage<M>;
     type Response = ();
 
+    /// Set when the machine names the kinds of its events or calls: a cast,
+    /// a call and a firing time-out are named from the message. A turn that
+    /// takes an event from the machine's own queue reads `"step"` in the
+    /// `sys` log, and the kind of that event in its `TurnFinished` event
+    /// and, when its failure ends the actor, in the `ActorEnded` event and
+    /// the crash report.
+    const MESSAGE_KIND: Option<fn(&StatemMessage<M>) -> &'static str> =
+        if M::EVENT_KIND.is_none() && M::CALL_KIND.is_none() {
+            None
+        } else {
+            Some(message_kind_of::<M>)
+        };
+
     async fn pre_start(&mut self, ctx: &mut ActorContext<Self>) -> ActorResult<()> {
         self.core.machine.init(ctx).await
     }
@@ -1230,7 +1262,12 @@ impl<M: StateMachine> Actor for StatemActor<M> {
                 Queued::firing(kind, generation, event)
             }
             Kind::Step => match self.core.queue.pop_front() {
-                Some(queued) => queued,
+                Some(queued) => {
+                    if Self::MESSAGE_KIND.is_some() {
+                        ctx.set_turn_message(Some(kind_safely(event_kind_of::<M>, &queued.event)));
+                    }
+                    queued
+                }
                 None => return Ok(()),
             },
         };
@@ -1246,6 +1283,38 @@ impl<M: StateMachine> Actor for StatemActor<M> {
         self.core.machine.terminate(reason, &self.core.state);
         Ok(())
     }
+}
+
+/// The kind of a machine's message, for [`StatemActor`]'s
+/// [`Actor::MESSAGE_KIND`]: the machine's own name for a cast's or a firing
+/// time-out's event and for a call's request, the variant otherwise.
+fn message_kind_of<M: StateMachine>(message: &StatemMessage<M>) -> &'static str {
+    match &message.kind {
+        Kind::Cast(event) => M::EVENT_KIND.map_or("cast", |kind| kind(event)),
+        Kind::Call(call, _) => M::CALL_KIND.map_or("call", |kind| kind(call)),
+        Kind::Fire(fired, _, event) => match M::EVENT_KIND {
+            Some(kind) => kind(event),
+            None => match fired {
+                Fired::Event => "event_timeout",
+                Fired::State => "state_timeout",
+                Fired::Named(_) => "timeout",
+            },
+        },
+        Kind::Step => "step",
+    }
+}
+
+/// The kind of an event an engine step takes from the machine's queue.
+fn event_kind_of<M: StateMachine>(event: &StatemEvent<M>) -> &'static str {
+    let (event, variant) = match event {
+        StatemEvent::Call(call, _) => return M::CALL_KIND.map_or("call", |kind| kind(call)),
+        StatemEvent::Cast(event) => (event, "cast"),
+        StatemEvent::Internal(event) => (event, "internal"),
+        StatemEvent::EventTimeout(event) => (event, "event_timeout"),
+        StatemEvent::StateTimeout(event) => (event, "state_timeout"),
+        StatemEvent::Timeout(_, event) => (event, "timeout"),
+    };
+    M::EVENT_KIND.map_or(variant, |kind| kind(event))
 }
 
 /// The answer of a `Result` read from a call's channel.

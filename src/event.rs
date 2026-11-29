@@ -187,6 +187,12 @@ where
     R: Send + 'static,
 {
     type Message = EventMessage<E, C, R>;
+
+    /// A manager names its own requests: `"notify"`, `"sync_notify"`,
+    /// `"call"`, `"add_handler"`, `"delete_handler"`, `"swap_handler"`,
+    /// `"which_handlers"` and `"owner_ended"`.
+    const MESSAGE_KIND: Option<fn(&EventMessage<E, C, R>) -> &'static str> =
+        Some(request_kind::<E, C, R>);
     type Response = ();
 
     async fn handle(
@@ -753,6 +759,20 @@ enum Kind<E, C, R> {
     Swap(HandlerId, SwapFn<E, C, R>, Reply<R>),
     Which(Reply<R>),
     OwnerEnded(HandlerId, StopReason),
+}
+
+/// The name of a manager's request, for its [`Actor::MESSAGE_KIND`].
+fn request_kind<E, C, R>(message: &EventMessage<E, C, R>) -> &'static str {
+    match message.kind {
+        Kind::Notify(_) => "notify",
+        Kind::Sync(..) => "sync_notify",
+        Kind::Call(..) => "call",
+        Kind::Add { .. } => "add_handler",
+        Kind::Delete(..) => "delete_handler",
+        Kind::Swap(..) => "swap_handler",
+        Kind::Which(_) => "which_handlers",
+        Kind::OwnerEnded(..) => "owner_ended",
+    }
 }
 
 /// The owner's side of a supervised slot: the cell holding why the slot left,

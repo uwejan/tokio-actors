@@ -609,6 +609,62 @@ pub trait Actor: Sized + Send + 'static {
     /// makes one spawn sensitive without this constant.
     const SENSITIVE: bool = false;
 
+    /// Names the kind of a message, for what the crate reports about the
+    /// turn that handles it: the
+    /// [`TurnFinished`](crate::telemetry::TelemetryEvent::TurnFinished)
+    /// event, the `sys` log's
+    /// [`MessageIn`](crate::actor::sys::DebugEvent::MessageIn) entry and,
+    /// when the turn fails and its failure ends the actor, the
+    /// `last_message` field of the
+    /// [`ActorEnded`](crate::telemetry::TelemetryEvent::ActorEnded) event and
+    /// of the crash report. While turns are timed, the kind of the turn in
+    /// flight is also on the actor's row of a system snapshot (`turn_message`)
+    /// and on the
+    /// [`TurnStuck`](crate::telemetry::TelemetryEvent::TurnStuck) report of
+    /// a turn that runs long; these two tell at most 64 kinds of one
+    /// incarnation apart and read `"other"` past that. The default is
+    /// `None`: no kind is named and no turn does any work for it.
+    ///
+    /// The function returns a static name, never text built from the message,
+    /// so a payload never reaches a report. It runs on the actor's task at the
+    /// start of each handler turn, inside the turn, and a panic in it is
+    /// caught: the kind reads `"panicked"` and the turn goes on; with
+    /// `panic = "abort"` it ends the process. The kind is reported for a
+    /// sensitive actor too, since it is a name the actor chose; map a kind
+    /// to a neutral name to hide it. Erlang/OTP's crash report prints the
+    /// last message itself, which `format_status/1` may redact, also for a
+    /// server that asked to stop with an abnormal reason; this crate keeps
+    /// only the name, because the handler takes the message by value, and
+    /// reports it for the turn whose failure ends the actor, so a turn whose
+    /// handler stops its own actor and returns `Ok` names no message.
+    ///
+    /// ```
+    /// use tokio_actors::actor::{context::ActorContext, Actor};
+    /// use tokio_actors::ActorResult;
+    ///
+    /// enum Task {
+    ///     Ask(String),
+    ///     Cancel,
+    /// }
+    ///
+    /// struct Agent;
+    ///
+    /// impl Actor for Agent {
+    ///     type Message = Task;
+    ///     type Response = ();
+    ///
+    ///     const MESSAGE_KIND: Option<fn(&Task) -> &'static str> = Some(|task| match task {
+    ///         Task::Ask(_) => "ask",
+    ///         Task::Cancel => "cancel",
+    ///     });
+    ///
+    ///     async fn handle(&mut self, _task: Task, _: &mut ActorContext<Self>) -> ActorResult<()> {
+    ///         Ok(())
+    ///     }
+    /// }
+    /// ```
+    const MESSAGE_KIND: Option<fn(&Self::Message) -> &'static str> = None;
+
     /// The actor's own account of its state, for
     /// [`ActorStatusInfo::state`](crate::types::ActorStatusInfo::state) and
     /// for the report of a crash. The default is `None`.

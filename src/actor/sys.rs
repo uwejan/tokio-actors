@@ -89,6 +89,11 @@ pub enum DebugEvent {
         reply_expected: bool,
         /// Whether the message came on the priority lane.
         priority: bool,
+        /// The kind of the message, as [`Actor::MESSAGE_KIND`] names it
+        /// (`"panicked"` when that function panicked, `"step"` for an event a
+        /// state machine takes from its own queue); `None` when the actor
+        /// names none.
+        kind: Option<&'static str>,
     },
     /// A handler returned a value to a caller that waits for the reply.
     MessageOut {

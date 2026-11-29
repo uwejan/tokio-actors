@@ -978,7 +978,7 @@ pub(crate) struct SupervisionState {
     pub owed: VecDeque<ChildStoppedInternal>,
     /// The names of owed reports whose child's spec is gone, by child and
     /// incarnation, for their final deliveries.
-    pub owed_names: HashMap<(ActorId, u64), String>,
+    pub owed_names: HashMap<(ActorId, u64), (Option<String>, bool)>,
     /// The acknowledgments of the children spawned while the supervisor
     /// starts, in spawn order, kept only under `strict_start`: the start waits
     /// for each of them before the supervisor answers its own spawn.
@@ -1087,11 +1087,21 @@ impl SupervisionState {
     }
 
     /// Leaves a report the run loop took and did not deliver for the final
-    /// deliveries, after the ones already left, with the child's name.
-    pub(crate) fn owe(&mut self, report: ChildStoppedInternal, name: Option<String>) {
-        if let Some(name) = name {
-            self.owed_names
-                .insert((report.child_id.clone(), report.incarnation), name);
+    /// deliveries, after the ones already left, with the child's name and
+    /// whether its spec is sensitive.
+    pub(crate) fn owe(
+        &mut self,
+        report: ChildStoppedInternal,
+        name: Option<String>,
+        sensitive: bool,
+    ) {
+        // Kept only for a child that has a name or is sensitive: the entry
+        // holds both, so the state grows by nothing for the bit.
+        if name.is_some() || sensitive {
+            self.owed_names.insert(
+                (report.child_id.clone(), report.incarnation),
+                (name, sensitive),
+            );
         }
         self.owed.push_back(report);
     }
@@ -1193,7 +1203,12 @@ impl SupervisionState {
         incarnation: u64,
         ticket: AttemptTicket,
     ) {
-        self.verdicts.keep_ticket(child_id, incarnation, ticket);
+        let sensitive = self
+            .registry
+            .get(child_id)
+            .is_some_and(|child| child.spec.sys.sensitive);
+        self.verdicts
+            .keep_ticket(child_id, incarnation, sensitive, ticket);
     }
 
     /// Ends the telemetry of the attempt that started the incarnation
@@ -1447,6 +1462,7 @@ impl SupervisionState {
             child_name: child.name.as_deref().map(str::to_string),
             reason,
             action: SupervisionAction::Removed,
+            sensitive: child.spec.sys.sensitive,
         };
         let prunable = rules::spec_prunable(self.config.strategy, child.spec.restart_type);
         self.pending_manual_events
@@ -1534,6 +1550,7 @@ impl SupervisionState {
         let (is_alive, restart_pending) =
             rules::child_info_flags(child.lifecycle, fate_present, in_restart_set);
         ChildInfo {
+            sensitive: child.spec.sys.sensitive,
             id: child.id.clone(),
             name: child.name.as_deref().map(str::to_string),
             restart_type: child.spec.restart_type,

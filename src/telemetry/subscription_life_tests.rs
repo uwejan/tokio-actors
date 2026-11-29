@@ -37,7 +37,7 @@ fn new_system() -> Arc<ActorSystem> {
 }
 
 fn aref(name: &str, incarnation: u64) -> ActorRef {
-    ActorRef::new_root(ActorId::from(name), incarnation)
+    ActorRef::new_root(ActorId::from(name), incarnation, false)
 }
 
 /// The reference of the last name, with the earlier names as its ancestors,
@@ -45,7 +45,7 @@ fn aref(name: &str, incarnation: u64) -> ActorRef {
 fn chain(names: &[&str]) -> ActorRef {
     let mut current = aref(names[0], 1);
     for name in &names[1..] {
-        current = ActorRef::new_child(ActorId::from(*name), 1, &current);
+        current = ActorRef::new_child(ActorId::from(*name), 1, &current, false);
     }
     current
 }
@@ -55,6 +55,8 @@ fn ended(actor: ActorRef) -> TelemetryEvent<'static> {
         actor,
         reason: StopReason::Graceful,
         lifetime: None,
+        last_message: None,
+        failed_turn: None,
     }
 }
 
@@ -86,7 +88,11 @@ fn own_ref(sys: &Arc<ActorSystem>, handle: &ActorHandle<Watcher>) -> ActorRef {
     super::identity_of(sys, handle.stop_lane().abort_record())
         .map(|identity| identity.actor().clone())
         .unwrap_or_else(|| {
-            ActorRef::new_root(handle.id().clone(), crate::telemetry::UNKNOWN_INCARNATION)
+            ActorRef::new_root(
+                handle.id().clone(),
+                crate::telemetry::UNKNOWN_INCARNATION,
+                false,
+            )
         })
 }
 
@@ -624,8 +630,8 @@ async fn subtree_match_reads_the_event_not_the_registry() {
         "the parent is freed"
     );
     let root = own_ref(&sys, &watcher);
-    let middle = ActorRef::new_child(parent_id, parent_ref.incarnation(), &root);
-    let grandchild = ActorRef::new_child(ActorId::from("grandchild"), 1, &middle);
+    let middle = ActorRef::new_child(parent_id, parent_ref.incarnation(), &root, false);
+    let grandchild = ActorRef::new_child(ActorId::from("grandchild"), 1, &middle, false);
     subscribe(&watcher, Filter::new(Scope::Subtree(root.id().clone()))).await;
     emit(&mode, ended(grandchild));
     wait_until("the grandchild's end", || plain_events(&got) == 1).await;

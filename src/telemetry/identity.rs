@@ -202,8 +202,13 @@ impl Identity {
     /// when an event needs it, from the supervisor's identity.
     pub(crate) fn actor(&self) -> &ActorRef {
         self.actor.get_or_init(|| match &self.parent {
-            Some(parent) => ActorRef::new_child(self.id.clone(), self.incarnation, parent.actor()),
-            None => ActorRef::new_root(self.id.clone(), self.incarnation),
+            Some(parent) => ActorRef::new_child(
+                self.id.clone(),
+                self.incarnation,
+                parent.actor(),
+                self.sensitive,
+            ),
+            None => ActorRef::new_root(self.id.clone(), self.incarnation, self.sensitive),
         })
     }
 
@@ -825,7 +830,7 @@ pub(crate) fn set_label(
 pub(crate) fn supervisor_ref(mode: &Mode, record: &IncarnationRef, id: &ActorId) -> ActorRef {
     match identity_for(mode, record, None, Some(id)) {
         Some(identity) => identity.actor().clone(),
-        None => ActorRef::new_root(id.clone(), UNKNOWN_INCARNATION),
+        None => ActorRef::new_root(id.clone(), UNKNOWN_INCARNATION, false),
     }
 }
 
@@ -839,7 +844,10 @@ pub(crate) fn supervisor_of(
 ) -> (ActorRef, Option<Arc<Identity>>) {
     match identity_for(mode, record, None, Some(id)) {
         Some(identity) => (identity.actor().clone(), Some(identity)),
-        None => (ActorRef::new_root(id.clone(), UNKNOWN_INCARNATION), None),
+        None => (
+            ActorRef::new_root(id.clone(), UNKNOWN_INCARNATION, false),
+            None,
+        ),
     }
 }
 

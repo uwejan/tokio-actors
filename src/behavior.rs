@@ -113,6 +113,11 @@ pub trait Behavior: Sized + Send + 'static {
     /// The type of response the behavior produces.
     type Response: Send + 'static;
 
+    /// Names the kind of a message for the reports about the turn that
+    /// handles it, as [`Actor::MESSAGE_KIND`] does for an actor; the adapter
+    /// passes it on. The default is `None`.
+    const MESSAGE_KIND: Option<fn(&Self::Message) -> &'static str> = None;
+
     /// Handles one message with this state and names the next state.
     fn handle(
         self,
@@ -428,6 +433,8 @@ impl<B: Behavior> BehaviorActor<B> {
 impl<B: Behavior> Actor for BehaviorActor<B> {
     type Message = B::Message;
     type Response = B::Response;
+
+    const MESSAGE_KIND: Option<fn(&B::Message) -> &'static str> = B::MESSAGE_KIND;
 
     async fn handle(
         &mut self,

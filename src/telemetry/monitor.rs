@@ -72,6 +72,13 @@ pub enum MonitorError {
     /// The length that ends the report is not below the length that starts it.
     #[error("the length that disables the report is not below the one that enables it")]
     DisableNotBelowEnable,
+    /// Another actor is the system's monitor. A system has one monitor, held
+    /// by the incarnation that installed it until that incarnation ends or
+    /// the monitor is cleared; only its holder replaces its settings. The
+    /// system's `system_monitor_settings` names the holder. Nothing was
+    /// changed.
+    #[error("another actor is the system's monitor")]
+    Taken,
     /// The monitor actor has ended, or is not an actor of this system.
     #[error("the monitor actor has ended")]
     MonitorEnded,
@@ -84,12 +91,33 @@ pub enum MonitorError {
 #[derive(Debug)]
 pub(crate) struct MonitorSlot {
     pub(crate) settings: MonitorSettings,
+    /// The holder's status plane: a holder whose end is final holds nothing.
+    pub(crate) holder: Holder,
     /// The number that names this monitor and no other.
     pub(crate) sub: SubscriptionId,
     /// Where the sweep offers the monitor's reports.
     pub(crate) inbox: Arc<MonitorInbox>,
     /// Ends the helper that delivers to the monitor.
     pub(crate) cancel: CancellationToken,
+}
+
+/// The status plane of the incarnation that holds the monitor.
+pub(crate) struct Holder(pub(crate) crate::actor::incarnation::StatusRx);
+
+impl Holder {
+    /// Whether the holder's end is final.
+    fn ended(&self) -> bool {
+        let reason = self.0.borrow().reason.is_some();
+        reason || self.0.status() == crate::types::ActorStatus::Stopped
+    }
+}
+
+impl std::fmt::Debug for Holder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Holder")
+            .field("ended", &self.ended())
+            .finish()
+    }
 }
 
 /// The length of the queue between the sweep and the helper that delivers to
@@ -273,17 +301,29 @@ pub(crate) fn refresh_watchdog(mode: &Mode, watchdog: &AtomicU64) {
 pub(crate) fn install(
     mode: &Mode,
     settings: MonitorSettings,
+    holder: Holder,
     sub: SubscriptionId,
     inbox: Arc<MonitorInbox>,
     cancel: CancellationToken,
     watchdog: &AtomicU64,
-) -> Option<MonitorSettings> {
+) -> Result<Option<MonitorSettings>, MonitorError> {
     let previous = {
         let mut tables = mode
             .sinks
             .tables
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // One holder: another incarnation's install is refused while the
+        // holder lives. Decided under the lock that changes the slot, so two
+        // installs cannot both find it free, and read from the holder's own
+        // status plane, so a holder whose end is final never refuses anyone.
+        if let Some(held) = tables.monitor.as_ref() {
+            let own = held.settings.monitor.id() == settings.monitor.id()
+                && held.settings.monitor.incarnation() == settings.monitor.incarnation();
+            if !own && !held.holder.ended() {
+                return Err(MonitorError::Taken);
+            }
+        }
         let previous = tables.monitor.take();
         mode.monitor_long_schedule_nanos
             .store(schedule_cell(&settings.config), Ordering::Relaxed);
@@ -291,6 +331,7 @@ pub(crate) fn install(
             .store(queue_cell(&settings.config), Ordering::Relaxed);
         tables.monitor = Some(MonitorSlot {
             settings,
+            holder,
             sub,
             inbox,
             cancel,
@@ -298,10 +339,10 @@ pub(crate) fn install(
         refresh_locked(mode, &tables, watchdog);
         previous
     };
-    previous.map(|old| {
+    Ok(previous.map(|old| {
         old.cancel.cancel();
         old.settings
-    })
+    }))
 }
 
 /// Removes the monitor and its thresholds, when the slot satisfies `mine`;

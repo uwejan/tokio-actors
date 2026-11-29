@@ -68,6 +68,25 @@ impl Actor for Tagged {
     }
 }
 
+/// The actor of `Tagged`'s message type that names its kinds: the kind is
+/// kept in the context, so the run future holds nothing more.
+struct Named;
+
+impl Actor for Named {
+    type Message = Say;
+    type Response = u32;
+
+    const MESSAGE_KIND: Option<fn(&Say) -> &'static str> = Some(|say| match say {
+        Say::Ping => "ping",
+        Say::Text(_) => "text",
+        Say::Pair(..) => "pair",
+    });
+
+    async fn handle(&mut self, _: Say, _: &mut ActorContext<Self>) -> ActorResult<u32> {
+        Ok(0)
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const RUN_FUTURE_U32: usize = 1200;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]

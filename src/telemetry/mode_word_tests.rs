@@ -19,7 +19,7 @@ fn noop() -> Arc<dyn Fn(&TelemetryEvent<'_>) + Send + Sync> {
 }
 
 fn actor() -> ActorRef {
-    ActorRef::new_root(ActorId::from("mode-word"), 1)
+    ActorRef::new_root(ActorId::from("mode-word"), 1, false)
 }
 
 fn turn_event() -> TelemetryEvent<'static> {
@@ -28,6 +28,7 @@ fn turn_event() -> TelemetryEvent<'static> {
         hook: HookKind::Handle,
         took: Duration::ZERO,
         outcome: TurnOutcome::Returned,
+        message: None,
     }
 }
 

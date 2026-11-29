@@ -272,6 +272,7 @@ async fn an_entry_names_the_reply_and_the_lane() {
     let message_in = |reply_expected, priority| DebugEvent::MessageIn {
         reply_expected,
         priority,
+        kind: None,
     };
     let out = DebugEvent::MessageOut { delivered: true };
     assert_eq!(
@@ -594,6 +595,7 @@ async fn a_trace_reaches_a_handler_for_each_entry_of_a_turn_that_returned() {
     let message_in = |reply_expected| DebugEvent::MessageIn {
         reply_expected,
         priority: false,
+        kind: None,
     };
     let out = DebugEvent::MessageOut { delivered: true };
     assert_eq!(

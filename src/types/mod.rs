@@ -912,6 +912,10 @@ pub struct ChildEvent {
     pub reason: StopReason,
     /// The action taken by the supervision runtime.
     pub action: SupervisionAction,
+    /// Whether the child is sensitive (its `SENSITIVE` constant or the
+    /// `sensitive()` option of its spec): a supervisor that logs or stores
+    /// `reason` checks this first, since a failure's text is the child's.
+    pub sensitive: bool,
 }
 
 /// Action taken by the supervision runtime in response to a child stopping.
@@ -951,6 +955,11 @@ pub enum SupervisionAction {
 }
 
 /// Introspection snapshot of an actor's current state.
+///
+/// This is what the actor answers when asked. What a reader gets without
+/// asking it (the turn in flight and the kind of its message, the callbacks
+/// counted, the size the actor reported, whether it is sensitive) is on the
+/// actor's row of the system's `snapshot`, with the `telemetry` feature.
 #[derive(Debug, Clone)]
 pub struct ActorStatusInfo {
     /// The actor's unique ID.
@@ -1047,6 +1056,9 @@ pub struct ChildInfo {
     /// The bound on the initialization of each restart of the child; `None`
     /// waits without a bound.
     pub start_timeout: Option<Duration>,
+    /// Whether the child is sensitive: its `SENSITIVE` constant or the
+    /// `sensitive()` option of its spec.
+    pub sensitive: bool,
 }
 
 /// The counts a supervisor's children add up to, as Erlang/OTP's

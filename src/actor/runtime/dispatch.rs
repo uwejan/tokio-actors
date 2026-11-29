@@ -12,7 +12,7 @@ use tokio::time::Duration;
 use super::{end_value, watch_yield, HeldAnswer, HookOutcome, ReplyDrain};
 use crate::actor::context::{ActorContext, ForwarderEnd};
 use crate::actor::envelope::Envelope;
-use crate::actor::incarnation::turn_clock::{push_turn, TurnMode};
+use crate::actor::incarnation::turn_clock::{push_handle_turn, push_turn, TurnMode};
 use crate::actor::incarnation::{IncarnationRef, TurnClock};
 use crate::actor::mailbox::MailRx;
 use crate::actor::panic::{catch_hook_t, payload_into_string, send_contained, AnswerHold};
@@ -20,6 +20,7 @@ use crate::actor::panic::{catch_hook_t, payload_into_string, send_contained, Ans
 use crate::actor::runtime::end_hooks;
 use crate::actor::supervision::{DeathOutcome, RestartOutcome};
 use crate::actor::sys::DebugEntry;
+use crate::actor::sys_state::message_kind;
 use crate::actor::turn::IdleKind;
 use crate::actor::{Actor, ActorEnvelope};
 use crate::error::ActorError;
@@ -426,6 +427,7 @@ pub(super) fn turn_done_hot<A: Actor>(
         }
     }
     if turn.armed(EventKind::TurnFinished) {
+        let message = ctx.turn_message();
         crate::telemetry::emit_hot(
             ctx.stop_lane().abort_record(),
             None,
@@ -436,6 +438,7 @@ pub(super) fn turn_done_hot<A: Actor>(
                 hook: HookKind::Handle,
                 took: took.unwrap_or_default(),
                 outcome: TurnOutcome::Returned,
+                message,
             },
         );
     }
@@ -466,12 +469,34 @@ fn turn_done_pumped<A: Actor>(
             );
         }
     }
-    push_turn(
+    push_handle_turn(
         ctx.stop_lane().abort_record(),
         turn,
         took,
-        HookKind::Handle,
+        ctx.turn_message(),
         TurnOutcome::Returned,
+    );
+}
+
+/// The `TurnFinished` event of a `handle` turn that is ending the actor with
+/// a failure (an `Err`, a panic, or the panic of dropping its undelivered
+/// reply), with the kind of its message, which is also kept for the crash
+/// report.
+#[cold]
+#[inline(never)]
+pub(super) fn handle_turn_failed<A: Actor>(
+    ctx: &mut ActorContext<A>,
+    turn: TurnMode,
+    took: Option<Duration>,
+    outcome: TurnOutcome,
+) {
+    ctx.mark_failed_turn(turn);
+    push_handle_turn(
+        ctx.stop_lane().abort_record(),
+        turn,
+        took,
+        ctx.turn_message(),
+        outcome,
     );
 }
 
@@ -529,13 +554,7 @@ pub(super) fn finish_turn<A: Actor>(
                                 ControlFlow::Continue(())
                             }
                             Some(payload) => {
-                                push_turn(
-                                    ctx.stop_lane().abort_record(),
-                                    turn,
-                                    took,
-                                    HookKind::Handle,
-                                    TurnOutcome::Panicked,
-                                );
+                                handle_turn_failed(ctx, turn, took, TurnOutcome::Panicked);
                                 undelivered_panic(ctx, payload)
                             }
                         };
@@ -558,25 +577,13 @@ pub(super) fn finish_turn<A: Actor>(
                     ControlFlow::Continue(())
                 }
                 Some(payload) => {
-                    push_turn(
-                        ctx.stop_lane().abort_record(),
-                        turn,
-                        took,
-                        HookKind::Handle,
-                        TurnOutcome::Panicked,
-                    );
+                    handle_turn_failed(ctx, turn, took, TurnOutcome::Panicked);
                     undelivered_panic(ctx, payload)
                 }
             }
         }
         Ok(Err(err)) => {
-            push_turn(
-                ctx.stop_lane().abort_record(),
-                turn,
-                took,
-                HookKind::Handle,
-                TurnOutcome::Failed,
-            );
+            handle_turn_failed(ctx, turn, took, TurnOutcome::Failed);
             // Cast-exception parity: an `Err` from `handle` stops
             // the actor identically on the notify and send paths. The
             // send path additionally has a caller to notify, and its
@@ -598,13 +605,7 @@ pub(super) fn finish_turn<A: Actor>(
             fail_with(ctx, err)
         }
         Err(payload) => {
-            push_turn(
-                ctx.stop_lane().abort_record(),
-                turn,
-                took,
-                HookKind::Handle,
-                TurnOutcome::Panicked,
-            );
+            handle_turn_failed(ctx, turn, took, TurnOutcome::Panicked);
             // A panic crashes the actor on BOTH paths exactly like a
             // returned `Err` does (cast-exception parity, same as the
             // arm above): the only difference is the panic payload
@@ -661,12 +662,19 @@ pub(super) async fn dispatch_one<A: Actor>(
     // unwinding through this function.
     ctx.clear_self_stop();
     let turn = turn_clock.begin();
+    // The kind of the message, for an actor that names kinds: computed inside
+    // the turn, before the handler takes the message by value. An actor that
+    // names none runs nothing here (the constant is read at compile time).
+    let kind = message_kind::<A>(&payload);
+    if A::MESSAGE_KIND.is_some() {
+        ctx.set_turn_message_at(kind, turn.stored());
+    }
     // The debug state, when the actor has any option on: the message is
     // counted and logged inside the turn, so an installed function that
     // blocks is a turn the watchdog sees. An actor with none pays this one
     // test.
     if let Some(state) = ctx.debug_mut() {
-        state.message_in(responder.is_some(), priority);
+        state.message_in(responder.is_some(), priority, kind);
     }
     // One poll site, as in the run loop's plain turn: the caller token is
     // `0`, and sets nothing, for a turn that records no wait.

@@ -220,7 +220,12 @@ impl DebugState {
     /// turn, logs it and shows it to the installed functions. A trace raises
     /// it once the turn has returned.
     #[inline(never)]
-    pub(crate) fn message_in(&mut self, reply_expected: bool, priority: bool) {
+    pub(crate) fn message_in(
+        &mut self,
+        reply_expected: bool,
+        priority: bool,
+        kind: Option<&'static str>,
+    ) {
         self.traced = [None, None];
         if let Some(stats) = &mut self.stats {
             stats.messages_in += 1;
@@ -229,6 +234,7 @@ impl DebugState {
         let entry = self.entry(DebugEvent::MessageIn {
             reply_expected,
             priority,
+            kind,
         });
         if let Some(ring) = &mut self.ring {
             ring.push(entry.clone());
@@ -410,7 +416,7 @@ mod tests {
             .get_mut()
             .unwrap()
             .push(("boom".into(), Box::new(|_| panic!("the function failed"))));
-        state.message_in(true, false);
+        state.message_in(true, false, None);
         assert!(state.installed.get_mut().unwrap().is_empty());
         let token = format!("actor_id={who} ");
         let logged: Vec<String> = lines
@@ -440,7 +446,7 @@ mod tests {
                 Install::Keep
             }),
         ));
-        state.message_in(true, false);
+        state.message_in(true, false, None);
         assert_eq!(shown.load(Ordering::SeqCst), 1);
         state.stopping(&StopReason::Graceful);
         assert_eq!(shown.load(Ordering::SeqCst), 1, "no function ran for it");

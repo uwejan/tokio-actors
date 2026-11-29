@@ -179,6 +179,8 @@ pub(super) struct StuckTurn {
     seq: u64,
     token: u64,
     elapsed: Duration,
+    /// The kind of the message the turn handles, read with its start.
+    message: Option<&'static str>,
     record: crate::actor::incarnation::IncarnationRef,
 }
 
@@ -205,12 +207,14 @@ pub(super) fn stuck_turns(system: &ActorSystem, threshold: Duration) -> Vec<Stuc
         .by_id
         .iter()
         .filter_map(|e| {
-            let (token, elapsed) = e.turn_clock.snapshot()?;
+            let view = e.turn_clock.view();
+            let elapsed = view.in_turn?;
             (elapsed > threshold).then(|| StuckTurn {
                 id: e.key().0.clone(),
                 seq: e.registration_seq,
-                token,
+                token: view.token,
                 elapsed,
+                message: view.message,
                 record: e.stop_lane.abort_record().clone(),
             })
         })
@@ -446,6 +450,7 @@ impl ActorSystem {
                             actor: identity.actor().clone(),
                             elapsed: turn.elapsed,
                             threshold,
+                            message: turn.message,
                         };
                         if to_sinks {
                             mode.push_owned(&identity, EventKind::TurnStuck, event);

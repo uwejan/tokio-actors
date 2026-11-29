@@ -95,12 +95,14 @@ impl ActorSystem {
             crate::telemetry::CTL_WATCHDOG,
             threshold_to_nanos(turn_warning_threshold) != 0,
         );
+        // The config's two switches are the application's own setting, so a
+        // hold made and dropped later leaves them as the config set them.
         telemetry
             .0
-            .set_ctl(crate::telemetry::CTL_TRACK_TURNS, turn_tracking);
+            .set_switch(crate::telemetry::CTL_TRACK_TURNS, turn_tracking);
         telemetry
             .0
-            .set_ctl(crate::telemetry::CTL_DEADLOCK, wait_cycle_detection);
+            .set_switch(crate::telemetry::CTL_DEADLOCK, wait_cycle_detection);
         // The registry is empty: a switch turned on here owes no pass.
         telemetry.0.mark_bound();
         Self {

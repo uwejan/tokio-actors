@@ -12550,6 +12550,7 @@ fn img_supervision(cfg: &Cfg, pre: &State, kept: &mut Vec<KeptSlot>) -> Supervis
                 child_name: None,
                 reason: img_reason(*r),
                 action: img_action(*a),
+                sensitive: false,
             },
         );
     }

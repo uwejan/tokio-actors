@@ -6,8 +6,9 @@ use tokio::runtime::Handle;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 
-use super::{no_extras, ActorContext, Extras, ForwarderEnd, NotClone};
+use super::{no_extras, ActorContext, Extras, FailedTurn, ForwarderEnd, NotClone};
 use crate::actor::handle::ActorHandle;
+use crate::actor::incarnation::turn_clock::TurnMode;
 use crate::actor::incarnation::{RaiseResult, StatusTx, StopLane, SubtreeHold, TurnClock};
 use crate::actor::monitor::MonitorState;
 use crate::actor::supervision::{
@@ -234,6 +235,38 @@ impl<A: Actor> ActorContext<A> {
         &self.turn_clock
     }
 
+    /// Reports the size, in bytes, this actor holds, as the actor itself
+    /// counts it: a system snapshot shows the last value reported as its
+    /// row's `reported_memory`.
+    /// The crate measures nothing: every actor of a process shares one heap,
+    /// so the figure is the actor's own and may be an estimate. One store,
+    /// with no other effect; a restarted actor starts with none. Without the
+    /// `telemetry` feature nothing reads it.
+    ///
+    /// ```rust
+    /// use tokio_actors::{
+    ///     actor::{context::ActorContext, Actor},
+    ///     ActorResult,
+    /// };
+    ///
+    /// struct Cache {
+    ///     pages: Vec<Vec<u8>>,
+    /// }
+    ///
+    /// impl Actor for Cache {
+    ///     type Message = Vec<u8>;
+    ///     type Response = ();
+    ///     async fn handle(&mut self, page: Vec<u8>, ctx: &mut ActorContext<Self>) -> ActorResult<()> {
+    ///         self.pages.push(page);
+    ///         ctx.set_reported_memory(self.pages.iter().map(Vec::len).sum());
+    ///         Ok(())
+    ///     }
+    /// }
+    /// ```
+    pub fn set_reported_memory(&self, bytes: usize) {
+        self.turn_clock.report_memory(bytes);
+    }
+
     /// Sets a label for this actor, shown in a system snapshot.
     pub fn set_label(&self, label: impl Into<String>) {
         crate::telemetry::set_label(
@@ -440,6 +473,78 @@ impl<A: Actor> ActorContext<A> {
         self.extras
             .as_deref_mut()
             .is_some_and(|e| std::mem::take(&mut e.ignore_start))
+    }
+
+    /// Names the message the current handler turn took (see
+    /// [`Actor::MESSAGE_KIND`](crate::actor::Actor::MESSAGE_KIND)): written at
+    /// the start of each handler turn of an actor that sets the constant, and
+    /// by the state machine adapter for the event an engine step takes.
+    ///
+    /// This form is the one a callback uses inside its turn (the state
+    /// machine's step): the kind is also shown to readers on other tasks when
+    /// the turn stored its start.
+    pub(crate) fn set_turn_message(&mut self, kind: Option<&'static str>) {
+        let extras = self.ex_mut();
+        extras.turn_message = kind;
+        if extras.turn_timed {
+            self.turn_clock.show_message(kind);
+        }
+    }
+
+    /// Names the message of the handler turn that just began and says whether
+    /// the turn stored its start (`timed`): a timed turn shows its kind to
+    /// readers on other tasks, an untimed one touches the context only.
+    #[inline]
+    pub(crate) fn set_turn_message_at(&mut self, kind: Option<&'static str>, timed: bool) {
+        let extras = self.ex_mut();
+        extras.turn_message = kind;
+        extras.turn_timed = timed;
+        if timed {
+            self.turn_clock.show_message(kind);
+        }
+    }
+
+    /// The kind of the message the current or last handler turn took, `None`
+    /// for an actor that names none, which reads nothing here (the constant is
+    /// read at compile time).
+    pub(crate) fn turn_message(&self) -> Option<&'static str> {
+        A::MESSAGE_KIND?;
+        self.ex().turn_message
+    }
+
+    /// Keeps the handler turn that is failing, for the end event and the
+    /// crash report: the kind of its message, for an actor that names kinds,
+    /// and its number, when `turn` was counted. An actor that names none, on
+    /// a turn that was not counted, keeps nothing and makes no extras. Called
+    /// right after the turn ended, before another begins, so the clock's
+    /// count is this turn's number.
+    pub(crate) fn mark_failed_turn(&mut self, turn: TurnMode) {
+        let counted = turn.tracks();
+        if A::MESSAGE_KIND.is_none() && !counted {
+            return;
+        }
+        let number = counted.then(|| self.turn_clock.turns());
+        let extras = self.ex_mut();
+        extras.failed_turn = FailedTurn {
+            message: extras.turn_message,
+            turn: number,
+        };
+    }
+
+    /// The handler turn that failed, if one did: read from extras an actor
+    /// has only when it names kinds or a counted turn of it failed.
+    pub(crate) fn failed_turn(&self) -> FailedTurn {
+        self.extras
+            .as_deref()
+            .map_or_else(FailedTurn::default, |extras| extras.failed_turn)
+    }
+
+    /// Puts back what `failed_turn` read before a delivery of the stop whose
+    /// failure did not become the exit reason.
+    pub(crate) fn keep_failed_turn(&mut self, kept: FailedTurn) {
+        if let Some(extras) = self.extras.as_deref_mut() {
+            extras.failed_turn = kept;
+        }
     }
 
     /// Ends the supervisor's start phase, in which a strict start keeps the

@@ -745,9 +745,9 @@ for record in sys.snapshot() {
 
 **Subscriptions.** `ctx.subscribe(filter, map)` sends an actor the events it selects: `map` turns each `Delivery` into one of the actor's own messages. A `Filter` names a `Scope` (the whole system, one actor id, or one actor id and every actor below it) and a `KindSet`; turn, run, timer tick and trace events go to handlers only. Each subscription has its own bounded queue, so the code that raises an event never waits for the subscriber: an event that finds the queue full is dropped and counted, and the next `Delivery` carries the count in `missed_before`, or a `SubscriptionNotice::Overflow` notice carries it when the queue runs empty first. An actor is never sent an event whose subject is itself, and a subscription ends when its actor stops or restarts, when its `map` panics, or at `ctx.unsubscribe(id)`.
 
-**Snapshot, monitor and switches.** `ActorSystem::snapshot()` reads an `ActorRecord` of every registered actor that has not ended without asking any of them, so a stuck actor does not delay it, and `ctx.set_label` names an actor in it. `system_monitor` makes one actor the system's monitor, told about long turns and long mailboxes as the monitor process of `erlang:system_monitor/2` is; a task of the system samples both, so a report comes some time after the crossing. `set_turn_tracking` and `set_wait_cycle_detection` (also `SystemConfig` fields) switch on turn timing and wait-cycle search, both off by default, and `is_quiescent` says whether a system is idle (`None` unless turn tracking is on and stays on during the call).
+**Snapshot, monitor and switches.** `ActorSystem::snapshot()` reads an `ActorRecord` of every registered actor that has not ended without asking any of them, so a stuck actor does not delay it, and `ctx.set_label` names an actor in it. A row also says whether the actor is sensitive (`row.actor.sensitive()`), the size the actor reported for itself with `ctx.set_reported_memory` (its own figure, never measured by the crate) and, while turns are timed, how long its turn in flight has run (`in_turn`) and the kind of the message that turn handles (`turn_message`, for an actor that names its kinds); while turn tracking is on it counts the callbacks the actor has begun (`turns`) and sums the time of those that ended (`busy`). `system_monitor` makes one actor the system's monitor, told about long turns, each with the kind of its message when the actor names kinds, and long mailboxes as the monitor process of `erlang:system_monitor/2` is; a task of the system samples both, so a report comes some time after the crossing. A system has one monitor, held by the actor that installed it: another actor that asks while the holder lives gets `MonitorError::Taken`, where Erlang/OTP's call replaces the monitor, and `clear_system_monitor` is the application's own call. `set_turn_tracking` and `set_wait_cycle_detection` (also `SystemConfig` fields) set the application's own turn timing and wait-cycle search, both off by default; a reader that does not own the system keeps either on with `hold_turn_tracking` or `hold_wait_cycle_detection`, whose hold releases the switch when dropped, and a switch is on while the application's setting is on or any hold lives. `is_quiescent` says whether a system is idle (`None` unless turn tracking is on and stays on during the call).
 
-**Reports.** With the `tracing` feature, log statements about one actor carry `actor_id`, `actor_name`, `incarnation` and `system`, with the exceptions the `telemetry` module's docs name; each actor's task runs inside a debug-level span named `actor`, created at the spawn when a subscriber is interested in it; an actor that ends with a failure, or with its supervisor's death, writes a crash report on the `tokio_actors::crash` target, and a supervisor writes `child_terminated`, `start_error`, `reached_max_restart_intensity` and `progress` reports on the `tokio_actors::supervisor` target, as the reports of Erlang/OTP's supervisor are.
+**Reports.** With the `tracing` feature, log statements about one actor carry `actor_id`, `actor_name`, `incarnation` and `system`, with the exceptions the `telemetry` module's docs name; each actor's task runs inside a debug-level span named `actor`, created at the spawn when a subscriber is interested in it; an actor that ends with a failure, or with its supervisor's death, writes a crash report on the `tokio_actors::crash` target, and a supervisor writes `child_terminated`, `start_error`, `reached_max_restart_intensity` and `progress` reports on the `tokio_actors::supervisor` target, as the reports of Erlang/OTP's supervisor are. When an actor's end came from a `handle` turn that failed and the actor names its kinds with `Actor::MESSAGE_KIND` (a `Behavior` and a `StateMachine` with their own constants; an `EventManager` names its requests itself), the crash report's `last_message` field names the kind of that turn's message, and the `ActorEnded` event carries the same name in its own `last_message` field, which needs the `telemetry` feature and not `tracing`; the same kinds are on each `handle` turn's `TurnFinished` event and on the `sys` log's `MessageIn` entries (where an event a state machine takes from its own queue reads `"step"`), which need the `telemetry` and `sys` features rather than `tracing`. When turn tracking was on as that turn began, the `ActorEnded` event and the crash report also carry `failed_turn`, the number of that failed turn among the callbacks the incarnation began, for an actor that names no kinds too. Every event that names an actor does so with an `ActorRef`, which says whether that actor is sensitive, so code that stores or shows a reason can leave a sensitive actor's out.
 
 ### Blocking Work
 
@@ -929,6 +929,7 @@ A spawn waits for `pre_start` and `on_started` before it resolves, so spawning m
 | `unsubscribe(id)` | End a subscription; `false` for an id this actor does not hold |
 | `add_sup_handler(&reference, handler, map)` | Add an event handler this actor supervises (see Event Manager Methods) |
 | `set_label(label)` | Set a label for this actor, shown in a system snapshot |
+| `set_reported_memory(bytes)` | Report the size this actor holds, by its own count, shown in a system snapshot |
 | `actor_id()` | This actor's ID |
 | `actor_name()` | This actor's registered name |
 | `status()` | Current lifecycle status |
@@ -1027,11 +1028,13 @@ A spawn waits for `pre_start` and `on_started` before it resolves, so spawning m
 | `attach_telemetry(id, kinds, handler)` | Attach a handler, a closure called with the telemetry events of `kinds`; `false`, attaching nothing, when a handler is already attached under `id` |
 | `detach_telemetry(id)` | Detach the handler attached under `id`; `false` when there is none |
 | `snapshot()` | A read-only `ActorRecord` of every registered actor that has not ended, read without asking any actor |
-| `system_monitor(&monitor, map, config)` | Make `monitor` the actor that is told about long turns and long mailboxes, as `erlang:system_monitor/2`; returns `Ok` with the settings it replaces or a `MonitorError`, and an empty `config` clears the monitor |
+| `system_monitor(&monitor, map, config)` | Make `monitor` the actor that is told about long turns and long mailboxes, as `erlang:system_monitor/2`; the holder's own call returns `Ok` with the settings it replaces, another actor's call while the holder lives returns `MonitorError::Taken`, and an empty `config` clears the monitor |
 | `system_monitor_settings()` | The settings of the system's monitor, if it has one |
-| `clear_system_monitor()` | Clear the system's monitor and return its settings |
-| `set_turn_tracking(on)` | Turn turn tracking on or off; off by default |
-| `set_wait_cycle_detection(on)` | Turn wait-cycle detection on or off; off by default; a cycle of waiting sends made inside hooks, none with a deadline, raises one `WaitCycle` event |
+| `clear_system_monitor()` | Clear the system's monitor, whoever holds it, and return its settings; the application's own call |
+| `set_turn_tracking(on)` | Set the application's own turn tracking; off by default; tracking stays on while a hold lives |
+| `hold_turn_tracking()` | Keep turn tracking on until the returned `SwitchHold` is dropped, for a reader that does not own the system |
+| `set_wait_cycle_detection(on)` | Set the application's own wait-cycle detection; off by default; a cycle of waiting sends made inside hooks, none with a deadline, raises one `WaitCycle` event |
+| `hold_wait_cycle_detection()` | Keep wait-cycle detection on until the returned `SwitchHold` is dropped |
 | `is_quiescent()` | Whether the system is quiescent now; `None` unless turn tracking is on and stays on during the call |
 
 ### PgScope Methods
@@ -1107,6 +1110,17 @@ Tests cover:
 | `alias_priority` | Priority alias with the priority gate |
 | `supervisor_ref` | Supervisor reference and auto shutdown |
 | `sys_telemetry` | Debug statistics and a telemetry handler |
+| `telemetry_observer` | Observer actor that subscribes to a subtree and reports each end: the failed message kind and turn, the supervisors above, the sensitive bit |
+| `actor_load` | Reader that holds turn tracking and prints each snapshot row: turns, busy time, the message handled now, the reported size |
+| `system_monitor` | Monitor actor told of a long turn with its message kind and of a long mailbox; a second monitor is refused |
+| `sync_sink` | Code outside the actors hands events to an actor with `try_notify` and counts the ones a full mailbox refuses |
+| `timer_rearm` | Recurring timer re-armed on a changed period with `cancel_timer` and `every_with` |
+| `child_replace` | Supervisor that replaces a child under the same name: `terminate_child`, `delete_child`, then a new spawn |
+| `blocking_work` | Blocking read handed to `spawn_blocking` and awaited inside the owner's `handle` |
+| `fault_stop` | Worker ended from outside with a failure of the panic class, without its state being read, and restarted by its supervisor |
+| `deferred_reply` | Reply handed from one actor to another inside a message and answered there in a later turn |
+| `side_child` | Child started beside a worker through the supervisor reference: restarted alone, ended before the worker |
+| `keyed_timeouts` | One state machine for many keys: a named time-out per key, each setting's id brought back by a timer message |
 
 Run with:
 ```bash

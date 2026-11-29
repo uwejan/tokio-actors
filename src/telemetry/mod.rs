@@ -5,6 +5,76 @@
 //! it this module keeps its event and filter types, no handler or
 //! subscription can be made, and no event is produced.
 //!
+//! # The events: who receives each and whom it names
+//!
+//! A hot kind is raised on the path of a turn, a run or a timer and reaches
+//! handlers (`ActorSystem::attach_telemetry`) only; every other kind reaches
+//! handlers and subscriptions (`ActorContext::subscribe`).
+//! [`EventKind::is_hot`] answers it in code. The actor an event names
+//! ([`TelemetryEvent::subject`]) is an [`ActorRef`]: its id, its incarnation
+//! number, the supervisors above it ([`ActorRef::ancestors`], parent first:
+//! the chain of supervision and nothing else) and whether it is sensitive
+//! ([`ActorRef::sensitive`]). An event that names no actor reaches a
+//! subscription of the whole system only.
+//!
+//! | Kind | Reaches | Names |
+//! |---|---|---|
+//! | `ActorSpawned`, `ActorStarted`, `StopRequested`, `KillStep`, `ActorEnded` | handlers and subscriptions | the actor; `ActorEnded` also carries `last_message` and `failed_turn` |
+//! | `ChildDied`, `RestartBudget`, `RestartAttempt`, `Unresponsive` | handlers and subscriptions | the child, with its supervisor in `supervisor` |
+//! | `TurnStuck`, `MailboxBacklog` | handlers, subscriptions and the system monitor | the actor; `TurnStuck` also carries the kind of the turn's message |
+//! | `SenderWaited` | handlers and subscriptions | the actor whose mailbox the send waited on |
+//! | `TurnFinished`, `RunFinished`, `TimerTick`, `Trace` | handlers only (hot) | the actor |
+//! | `SpawnRefused`, `WaitCycle`, `HelperEnded`, `HandlerDetached`, `Dropped` | handlers and subscriptions of the whole system | no actor; a cycle lists its members, a helper its owner |
+//!
+//! ## The words of a turn
+//!
+//! [`HookKind`] names the callback a turn ran and [`TurnOutcome`] how it
+//! ended:
+//!
+//! | `HookKind` | Callback |
+//! |---|---|
+//! | `PreStart`, `OnStarted` | the two start hooks |
+//! | `Handle` | `handle`, for a message, a notice mapped to a message or a state machine's step |
+//! | `PreStop`, `OnStopped` | the two stop hooks |
+//! | `OnChildStopped` | a supervisor's callback for a child's end |
+//! | `OnIdle` | the idle hook |
+//! | `Sys` | a closure run on the actor's task at a system boundary: `inspect`, `replace_state`, a `format_status` call, a `SupervisorRef` start |
+//!
+//! `TurnOutcome` is `Returned` for `Ok`, `Failed` for an `Err` and `Panicked`
+//! for a panic. A message kind (`message` on `TurnFinished` and `TurnStuck`,
+//! `last_message` on `ActorEnded`, `turn_message` on a snapshot row, `kind`
+//! on the `sys` log's `MessageIn`) is not one of these words unless the
+//! actor chose it: it is the name the actor's own `MESSAGE_KIND` gives the
+//! message. The crate adds three names of its own: `panicked` when the
+//! function that names kinds panicked; `step` for a state machine's engine
+//! step, in the `sys` log and, on a snapshot row or a stuck report, until the
+//! step takes its event from the machine's queue; and `other` on a snapshot
+//! row or a stuck report for a kind past the 64 one incarnation is told apart
+//! by.
+//!
+//! ## What reads an actor from outside
+//!
+//! | Read | Gives | Asks the actor |
+//! |---|---|---|
+//! | `ActorSystem::snapshot` | one row per actor: status, mailbox, the size it reported and whether it is sensitive; while turns are timed, the turn in flight and its message kind; while turn tracking is on, the callbacks counted and their summed time; while wait-cycle detection is on, the actor it waits on | no: a stuck actor does not delay it |
+//! | `ActorHandle::get_status` | status, mailbox and the actor's own `format_status` text | yes, at its next turn boundary |
+//! | `sys().statistics()` | the `handle` turns and messages the actor itself counted | yes, and statistics must be on |
+//!
+//! A snapshot row whose supervisor has left the system's registry, and whose
+//! identity was not recorded at its spawn, is built without it: its reference
+//! then starts the chain at the row itself.
+//!
+//! # The crash report
+//!
+//! With the `tracing` feature, an actor that ends with a failure, or with
+//! its supervisor's death, writes one error line on the `tokio_actors::crash`
+//! target with `report = "crash_report"` and these fields beside the four
+//! below: `reason`, `last_message` (the
+//! kind of the message whose `handle` turn failed), `failed_turn` (that
+//! turn's number, while turn tracking was on), `state` (the actor's
+//! `format_status` text, never for a sensitive actor) and `log` (the entries
+//! of its `sys` log).
+//!
 //! # Fields of the `tracing` output
 //!
 //! With the `tracing` feature, a log statement about one actor carries these
@@ -43,8 +113,18 @@
 //!   writes one error on the `tokio_actors::crash` target with its id, name,
 //!   incarnation, system, reason, the text its `format_status` returns and
 //!   the entries of its log, as an Erlang/OTP process that crashes writes its
-//!   crash report. An end by `Graceful`, `ParentRequest` or `Cancelled`, and a
-//!   `Kill`, writes none, and `format_status` is called for the report only
+//!   crash report. When the end came from a `handle` turn that failed (in
+//!   the message loop, or a notice delivered at the stop whose failure
+//!   became the reason) and the actor names its kinds with
+//!   [`Actor::MESSAGE_KIND`](crate::actor::Actor::MESSAGE_KIND), the report's
+//!   `last_message` field names the kind of that turn's message, where
+//!   Erlang/OTP's report prints the last message itself; a turn whose
+//!   handler stops its own actor and returns `Ok` is not a failed turn and
+//!   names no message. The [`ActorEnded`](TelemetryEvent::ActorEnded) event
+//!   carries the same name in its `last_message` field, which needs the
+//!   `telemetry` feature and not `tracing`: a handler reads the kind as a
+//!   value. An end by `Graceful`, `ParentRequest` or `Cancelled`, and a
+//!   `Kill`, writes no report, and `format_status` is called for the report only
 //!   when a subscriber takes the target.
 //! * A supervisor writes, on the `tokio_actors::supervisor` target with a
 //!   `report` field, `child_terminated` for every exit of a permanent child
@@ -166,6 +246,8 @@ pub(crate) use identity::{
 };
 #[cfg(feature = "tracing")]
 pub(crate) use identity::{log_fields, LogFields};
+#[cfg(feature = "telemetry")]
+pub use mode::SwitchHold;
 #[allow(unused_imports)]
 pub(crate) use mode::{
     Mode, ModeOwner, CLASS_MASK, CTL_DEADLOCK, CTL_TRACK_TURNS, CTL_WATCHDOG, RESOLVING,

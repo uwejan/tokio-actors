@@ -224,6 +224,7 @@ pub(super) async fn handle_worklist_with<A: Actor>(
                     .supervision_ref()
                     .and_then(|sup| sup.registry.get(&ev.child_id))
                     .and_then(|child| child.name.as_deref().map(str::to_string));
+                let child_sensitive = super::children::child_is_sensitive(ctx, &ev.child_id);
                 let mut removed = None;
                 if steps.manual_override {
                     removed = prune_spec_if_needed(ctx, &ev.child_id);
@@ -232,7 +233,7 @@ pub(super) async fn handle_worklist_with<A: Actor>(
                 if let Some(err) = drop_removed(ctx, removed) {
                     // An ignored end owes no report.
                     if !ev.ignored {
-                        owe_report(ctx, ev, child_name);
+                        owe_report(ctx, ev, child_name, child_sensitive);
                     }
                     return ControlFlow::Break(StopReason::Failure(err));
                 }
@@ -246,6 +247,7 @@ pub(super) async fn handle_worklist_with<A: Actor>(
                     child_name,
                     reason: ev.reason,
                     action,
+                    sensitive: child_sensitive,
                 };
                 deliver_child_event(actor, ctx, &child_event, ev.incarnation).await?;
                 continue;
@@ -260,7 +262,13 @@ pub(super) async fn handle_worklist_with<A: Actor>(
                     .supervision_mut()
                     .map(|sup| sup.budget.check_and_record(now));
                 if let Some(charge) = &charge {
-                    emit_restart_budget(ctx, &ev.child_id, ev.incarnation, charge);
+                    emit_restart_budget(
+                        ctx,
+                        &ev.child_id,
+                        ev.incarnation,
+                        super::children::child_is_sensitive(ctx, &ev.child_id),
+                        charge,
+                    );
                 }
                 let budget_ok = charge.is_some_and(|charge| charge.accepted);
                 if budget_ok {
@@ -271,11 +279,13 @@ pub(super) async fn handle_worklist_with<A: Actor>(
                     .supervision_ref()
                     .and_then(|sup| sup.registry.get(&ev.child_id))
                     .and_then(|child| child.name.as_deref().map(str::to_string));
+                let child_sensitive = super::children::child_is_sensitive(ctx, &ev.child_id);
                 let child_event = ChildEvent {
                     child_id: ev.child_id,
                     child_name,
                     reason: ev.reason,
                     action: SupervisionAction::BudgetExhausted,
+                    sensitive: child_sensitive,
                 };
                 deliver_child_event(actor, ctx, &child_event, ev.incarnation).await?;
                 ctx.record_failure(SupervisionError::BudgetExhausted.into());
@@ -315,6 +325,7 @@ pub(super) async fn handle_worklist_with<A: Actor>(
             .supervision_ref()
             .and_then(|sup| sup.registry.get(&ev.child_id))
             .and_then(|child| child.name.as_deref().map(str::to_string));
+        let child_sensitive = super::children::child_is_sensitive(ctx, &ev.child_id);
 
         // The supervisor's report of the death, before the decision it leads
         // to, as Erlang/OTP's `do_restart` writes it.
@@ -349,7 +360,7 @@ pub(super) async fn handle_worklist_with<A: Actor>(
             )
         });
         if let Some((incarnation, charge)) = &charged {
-            emit_restart_budget(ctx, &ev.child_id, *incarnation, charge);
+            emit_restart_budget(ctx, &ev.child_id, *incarnation, child_sensitive, charge);
         }
 
         let mut removed = None;
@@ -434,7 +445,7 @@ pub(super) async fn handle_worklist_with<A: Actor>(
             Some(StrategyOutcome::BudgetExhausted) => SupervisionAction::BudgetExhausted,
         };
         if let Some(err) = drop_removed(ctx, removed) {
-            owe_report(ctx, ev, child_name);
+            owe_report(ctx, ev, child_name, child_sensitive);
             return ControlFlow::Break(StopReason::Failure(err));
         }
 
@@ -443,6 +454,7 @@ pub(super) async fn handle_worklist_with<A: Actor>(
             child_name,
             reason: ev.reason,
             action,
+            sensitive: child_sensitive,
         };
         deliver_child_event(actor, ctx, &child_event, ev.incarnation).await?;
 
@@ -505,6 +517,10 @@ async fn retry_group<A: Actor>(
                     .and_then(|child| child.name.as_deref().map(str::to_string)),
                 reason: failed.reason.clone(),
                 action: SupervisionAction::RestartInitiated,
+                sensitive: sup
+                    .registry
+                    .get(&failed.child_id)
+                    .is_some_and(|child| child.spec.sys.sensitive),
             },
             failed.incarnation,
         ));

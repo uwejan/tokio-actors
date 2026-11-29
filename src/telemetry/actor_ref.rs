@@ -16,6 +16,7 @@ pub struct ActorRef {
     id: ActorId,
     incarnation: u64,
     ancestry: Ancestry,
+    sensitive: bool,
 }
 
 /// The ancestors of an incarnation, parent first; cloning shares the chain.
@@ -26,6 +27,7 @@ pub(crate) struct Ancestry(Option<Arc<AncestorNode>>);
 pub(crate) struct AncestorNode {
     id: ActorId,
     incarnation: u64,
+    sensitive: bool,
     next: Ancestry,
 }
 
@@ -46,33 +48,48 @@ impl<'a> Iterator for Ancestors<'a> {
 }
 
 impl ActorRef {
-    /// A reference to an incarnation with no ancestors.
-    pub(crate) fn new_root(id: ActorId, incarnation: u64) -> Self {
+    /// A reference to an incarnation with no ancestors. Every constructor
+    /// takes `sensitive`, whether the actor is sensitive, so no reference is
+    /// built without the answer.
+    pub(crate) fn new_root(id: ActorId, incarnation: u64, sensitive: bool) -> Self {
         Self {
             id,
             incarnation,
             ancestry: Ancestry(None),
+            sensitive,
         }
     }
 
     /// A reference to a child incarnation of `parent`.
-    pub(crate) fn new_child(id: ActorId, incarnation: u64, parent: &ActorRef) -> Self {
+    pub(crate) fn new_child(
+        id: ActorId,
+        incarnation: u64,
+        parent: &ActorRef,
+        sensitive: bool,
+    ) -> Self {
         let node = AncestorNode {
             id: parent.id.clone(),
             incarnation: parent.incarnation,
+            sensitive: parent.sensitive,
             next: parent.ancestry.clone(),
         };
         Self {
             id,
             incarnation,
             ancestry: Ancestry(Some(Arc::new(node))),
+            sensitive,
         }
     }
 
-    /// The reference of a child of `parent` where only the child's ids are
-    /// known.
-    pub(crate) fn for_child_of(parent: &ActorRef, id: ActorId, incarnation: u64) -> Self {
-        Self::new_child(id, incarnation, parent)
+    /// The reference of a child of `parent` where only the child's ids and
+    /// its spec's sensitivity are known.
+    pub(crate) fn for_child_of(
+        parent: &ActorRef,
+        id: ActorId,
+        incarnation: u64,
+        sensitive: bool,
+    ) -> Self {
+        Self::new_child(id, incarnation, parent, sensitive)
     }
 
     /// The reference of the supervisor above this incarnation, with its own
@@ -82,12 +99,25 @@ impl ActorRef {
             id: node.id.clone(),
             incarnation: node.incarnation,
             ancestry: node.next.clone(),
+            sensitive: node.sensitive,
         })
     }
 
     /// The actor's id.
     pub fn id(&self) -> &ActorId {
         &self.id
+    }
+
+    /// Whether the actor is sensitive (its
+    /// [`Actor::SENSITIVE`](crate::actor::Actor::SENSITIVE) constant or the
+    /// `sensitive()` option of its spawn): its state is never shown and the
+    /// crate's own log lines print no text of its failures. An event still
+    /// carries the actor's full reason, so a reader that stores or shows
+    /// reasons checks this first. Every event and every snapshot row answers
+    /// it for the actor it names; a supervisor the system does not hold reads
+    /// `false`.
+    pub fn sensitive(&self) -> bool {
+        self.sensitive
     }
 
     /// The incarnation number of the actor: never 0, and unique among the

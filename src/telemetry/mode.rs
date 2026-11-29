@@ -86,6 +86,72 @@ pub(crate) struct Mode {
     binding: Mutex<()>,
     /// The live-hold count, for a system of an application's own.
     pub(crate) holds: LiveHolds,
+    /// The two switches independent readers share. A leaf lock, taken by the
+    /// calls that set or hold a switch and by a hold's drop, on no turn path.
+    switches: Mutex<Switches>,
+}
+
+/// The switches independent readers share, turn tracking and wait-cycle
+/// detection: for each, the application's own setting and the holds that
+/// keep it on.
+#[derive(Debug, Default)]
+struct Switches {
+    track_turns: SwitchState,
+    deadlock: SwitchState,
+}
+
+/// One shared switch: on while the application's own setting stands or a
+/// hold lives.
+#[derive(Clone, Copy, Debug, Default)]
+struct SwitchState {
+    own: bool,
+    holds: usize,
+}
+
+/// Keeps one of a system's shared telemetry switches on:
+/// [turn tracking](crate::system::ActorSystem::hold_turn_tracking) or
+/// [wait-cycle detection](crate::system::ActorSystem::hold_wait_cycle_detection).
+///
+/// The switch stays on while any hold of it lives or the application's own
+/// setting (`set_turn_tracking(true)`, `set_wait_cycle_detection(true)`, the
+/// system's config) stands, so two readers that each need it never switch it
+/// off under one another, and a reader that ends releases it by dropping its
+/// hold. Dropping the last hold turns the switch off unless the application's
+/// own setting keeps it on.
+///
+/// A hold keeps the system's telemetry state alive and nothing else: not the
+/// system, not an actor. It can be dropped on any thread, and after the
+/// system has shut down.
+///
+/// Needs the `telemetry` feature, which is on by default.
+#[cfg(feature = "telemetry")]
+#[must_use = "the switch is released when the hold is dropped"]
+pub struct SwitchHold {
+    mode: Arc<Mode>,
+    bit: u64,
+}
+
+#[cfg(feature = "telemetry")]
+impl fmt::Debug for SwitchHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let switch = if self.bit == CTL_TRACK_TURNS {
+            "turn_tracking"
+        } else {
+            "wait_cycle_detection"
+        };
+        f.debug_struct("SwitchHold")
+            .field("switch", &switch)
+            .finish()
+    }
+}
+
+#[cfg(feature = "telemetry")]
+impl Drop for SwitchHold {
+    fn drop(&mut self) {
+        self.mode.switch(self.bit, |state| {
+            state.holds = state.holds.saturating_sub(1)
+        });
+    }
 }
 
 impl fmt::Debug for Mode {
@@ -118,6 +184,7 @@ impl Mode {
             bound: AtomicU64::new(0),
             binding: Mutex::new(()),
             holds: LiveHolds::default(),
+            switches: Mutex::new(Switches::default()),
         }
     }
 
@@ -236,6 +303,41 @@ impl Mode {
     #[inline]
     pub(crate) fn word(&self) -> u64 {
         self.gate.word.load(Ordering::Relaxed)
+    }
+
+    /// Changes the state of the shared switch `bit` (turn tracking or
+    /// wait-cycle detection) and stores the bit it gives: on while the
+    /// application's own setting stands or a hold lives. The bit is stored
+    /// under the lock, so two changes never leave it apart from the state.
+    fn switch(&self, bit: u64, change: impl FnOnce(&mut SwitchState)) {
+        let mut switches = self
+            .switches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = if bit == CTL_TRACK_TURNS {
+            &mut switches.track_turns
+        } else {
+            &mut switches.deadlock
+        };
+        change(state);
+        let on = state.own || state.holds > 0;
+        self.set_ctl(bit, on);
+    }
+
+    /// The application's own setting of the shared switch `bit`: a hold of
+    /// the same switch keeps it on whatever this says.
+    pub(crate) fn set_switch(&self, bit: u64, on: bool) {
+        self.switch(bit, |state| state.own = on);
+    }
+
+    /// One more hold of the shared switch `bit`, released by its drop.
+    #[cfg(feature = "telemetry")]
+    pub(crate) fn hold_switch(self: &Arc<Self>, bit: u64) -> SwitchHold {
+        self.switch(bit, |state| state.holds += 1);
+        SwitchHold {
+            mode: self.clone(),
+            bit,
+        }
     }
 
     /// Sets or clears the control bit `bit`. The class bits are not touched.

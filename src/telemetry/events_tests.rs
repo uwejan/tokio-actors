@@ -246,6 +246,7 @@ fn ended(events: &Events) -> Vec<End<'_>> {
                 actor,
                 reason,
                 lifetime,
+                ..
             } => Some((actor, reason, *lifetime)),
             _ => None,
         })
@@ -803,8 +804,11 @@ async fn the_verdict_is_reported_once_per_incarnation() {
         .collect(KindSet::of(&[EventKind::Unresponsive]));
     // A child with no recorded identity: the supervisor reads as its id,
     // a root with the unknown incarnation.
-    let supervisor =
-        ActorRef::new_root(ActorId::from("sup"), crate::telemetry::UNKNOWN_INCARNATION);
+    let supervisor = ActorRef::new_root(
+        ActorId::from("sup"),
+        crate::telemetry::UNKNOWN_INCARNATION,
+        false,
+    );
     let verdicts: Arc<Verdicts> = Arc::default();
     verdicts.set_supervisor(ActorId::from("sup"));
 

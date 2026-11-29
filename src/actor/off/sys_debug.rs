@@ -20,7 +20,12 @@ impl DebugState {
         match *self {}
     }
 
-    pub(crate) fn message_in(&mut self, _reply_expected: bool, _priority: bool) {
+    pub(crate) fn message_in(
+        &mut self,
+        _reply_expected: bool,
+        _priority: bool,
+        _kind: Option<&'static str>,
+    ) {
         match *self {}
     }
 

@@ -38,6 +38,36 @@ pub struct ActorRecord {
     pub waiting_on: Option<ActorRef>,
     /// Whether the actor is suspended and takes no message.
     pub suspended: bool,
+    /// The callbacks this incarnation has begun while
+    /// [turn tracking](crate::system::ActorSystem::set_turn_tracking) was on,
+    /// the one in flight included: `handle` turns and every other callback
+    /// (a start or stop hook, `on_child_stopped`, `on_idle`, the map of a
+    /// trapped link exit, a `sys` request that reads or changes its value, a
+    /// `format_status` call, a start through a `SupervisorRef`). While a turn
+    /// runs this is that turn's number, the one
+    /// [`ActorEnded::failed_turn`](crate::telemetry::TelemetryEvent::ActorEnded)
+    /// names when the turn fails. `None` while tracking is off; a restarted
+    /// actor counts from zero. The `sys` statistics count `handle` turns only.
+    pub turns: Option<u64>,
+    /// The summed length of the counted callbacks that have ended. The turn
+    /// in flight is not in it (its time so far is `in_turn`), and a row never
+    /// holds one turn in both; a turn that ended as the row was read may be
+    /// in neither until the next look. `None` while turn tracking is off.
+    pub busy: Option<Duration>,
+    /// The kind of the message the `handle` turn in flight took, as
+    /// [`Actor::MESSAGE_KIND`](crate::actor::Actor::MESSAGE_KIND) names it;
+    /// for a state machine's engine step, the kind of the event the step
+    /// took. Read with the turn's start, so it is the kind of the turn
+    /// `in_turn` times. `None` when no turn is in flight, when the callback
+    /// in flight is not `handle`, when the actor names no kinds, and while
+    /// turns are not timed (the conditions of `in_turn`). An actor that names
+    /// more than 64 kinds reads `other` for the ones past that.
+    pub turn_message: Option<&'static str>,
+    /// The size, in bytes, the actor last reported for itself with
+    /// [`set_reported_memory`](crate::actor::context::ActorContext::set_reported_memory):
+    /// the actor's own figure, never measured by the crate. `None` until it
+    /// reports; it needs no switch.
+    pub reported_memory: Option<usize>,
     pub(crate) coupling: CouplingInfo,
 }
 

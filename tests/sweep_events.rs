@@ -244,6 +244,7 @@ fn a_stuck_turn_is_reported_once_at_the_smallest_threshold() {
                     actor,
                     elapsed,
                     threshold,
+                    ..
                 } = event
                 {
                     let _ = tx.send((actor.id().clone(), *elapsed, *threshold));
@@ -311,7 +312,14 @@ fn a_stuck_turn_is_reported_once_at_the_smallest_threshold() {
             long_schedule: Some(Duration::from_millis(100)),
             long_message_queue: None,
         };
-        assert!(sys.system_monitor(&parked, map, config).unwrap().is_some());
+        // The monitor so far is another actor: it is cleared before this one
+        // installs, since only a monitor's holder replaces it.
+        assert!(sys.clear_system_monitor().is_some());
+        assert_eq!(
+            sys.system_monitor(&parked, map, config)
+                .map(|old| old.is_none()),
+            Ok(true)
+        );
         parked.notify(Parked::Fill).await.unwrap();
         until("the monitor's turn to park", || {
             parked_taken.load(Ordering::SeqCst) == 1
@@ -484,10 +492,12 @@ fn a_mailbox_is_reported_at_each_edge_once_and_when_its_actor_ends() {
             ));
         }
 
-        // y is long (three waiting) and told to mon2; mon3 replaces mon2.
+        // y is long (three waiting) and told to mon2; mon2 is cleared and mon3
+        // installs.
         let (tx3, mut told3) = mpsc::unbounded_channel();
         let mon3 = Mon { tx: tx3 }.spawn().on_system(&sys).await.unwrap();
-        assert!(sys.system_monitor(&mon3, |d| d, edges()).unwrap().is_some());
+        assert!(sys.clear_system_monitor().is_some());
+        assert_eq!(sys.system_monitor(&mon3, |d| d, edges()), Ok(None));
         y_gate.add_permits(2);
         until("y to fall to one waiting", || y.mailbox_len() == 1).await;
         saw(&mut seen, y.id(), false).await;
@@ -523,10 +533,12 @@ fn a_mailbox_is_reported_at_each_edge_once_and_when_its_actor_ends() {
         .on_system(&sys)
         .await
         .unwrap();
-        assert!(sys
-            .system_monitor(&parked, Parked::Told, edges())
-            .unwrap()
-            .is_some());
+        assert!(sys.clear_system_monitor().is_some());
+        assert_eq!(
+            sys.system_monitor(&parked, Parked::Told, edges())
+                .map(|old| old.is_none()),
+            Ok(true)
+        );
         parked.notify(Parked::Fill).await.unwrap();
         until("the monitor's turn to park", || {
             p_taken.load(Ordering::SeqCst) == 1

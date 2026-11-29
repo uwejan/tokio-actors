@@ -1,6 +1,6 @@
 //! The system monitor through the public API: which configurations it
-//! accepts, how a second monitor replaces the first, what clears it, and that
-//! it leaves the turn warning threshold alone.
+//! accepts, that it has one holder which another actor cannot replace, what
+//! clears it, and that it leaves the turn warning threshold alone.
 #![cfg(feature = "telemetry")]
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -140,11 +140,13 @@ fn a_refused_call_names_its_reason_and_leaves_the_previous_monitor() {
     });
 }
 
-/// A second monitor returns the first's settings and replaces it, an empty
-/// configuration and `clear_system_monitor` return what they remove, and a
-/// monitor whose actor ends is cleared.
+/// A monitor has one holder: another actor's install is refused and changes
+/// nothing, the holder replaces its own settings and gets the ones replaced,
+/// an empty configuration and `clear_system_monitor` return what they remove
+/// and free the monitor for any actor, and a monitor whose actor ends is
+/// cleared.
 #[test]
-fn a_monitor_is_replaced_cleared_and_dropped_with_its_actor() {
+fn a_monitor_has_one_holder_and_is_cleared_or_dropped_with_its_actor() {
     common::run(2, async {
         let sys = ActorSystem::create(uname("slot")).unwrap();
         let (a, _a_rx) = spawn_mon(&sys).await;
@@ -171,11 +173,20 @@ fn a_monitor_is_replaced_cleared_and_dropped_with_its_actor() {
         assert_eq!(first.monitor.id(), a.id());
         assert_eq!(first.config, schedule(300));
 
-        let replaced = sys.system_monitor(&b, |d| d, queue(4, 1)).unwrap();
+        // Another actor is refused while the holder lives, and nothing moves.
+        assert_eq!(
+            sys.system_monitor(&b, |d| d, queue(4, 1)),
+            Err(MonitorError::Taken)
+        );
+        assert_eq!(sys.system_monitor_settings().as_ref(), Some(&first));
+
+        // The holder replaces its own settings.
+        let replaced = sys.system_monitor(&a, |d| d, queue(4, 1)).unwrap();
         assert_eq!(replaced, Some(first));
         let second = sys.system_monitor_settings().unwrap();
-        assert_eq!(second.monitor.id(), b.id());
-        // The replaced monitor's helper ends and leaves the new monitor in
+        assert_eq!(second.monitor.id(), a.id());
+        assert_eq!(second.config, queue(4, 1));
+        // The helper of the settings replaced ends and leaves the new ones in
         // place.
         let owner = timeout(BOUND, ends.recv()).await.unwrap().unwrap();
         assert_eq!(&owner, a.id());
@@ -184,7 +195,14 @@ fn a_monitor_is_replaced_cleared_and_dropped_with_its_actor() {
         assert_eq!(sys.system_monitor_settings(), None);
         assert_eq!(sys.clear_system_monitor(), None);
 
-        // An empty configuration clears.
+        // After a clear another actor installs. An empty configuration
+        // clears.
+        assert_eq!(sys.system_monitor(&b, |d| d, schedule(300)), Ok(None));
+        assert_eq!(
+            sys.system_monitor(&a, |d| d, schedule(300)),
+            Err(MonitorError::Taken)
+        );
+        assert!(sys.clear_system_monitor().is_some());
         assert_eq!(sys.system_monitor(&a, |d| d, schedule(300)), Ok(None));
         let third = sys.system_monitor_settings().unwrap();
         let cleared = sys.system_monitor(&a, |d| d, MonitorConfig::default());
@@ -195,6 +213,12 @@ fn a_monitor_is_replaced_cleared_and_dropped_with_its_actor() {
         assert_eq!(sys.system_monitor(&b, |d| d, schedule(300)), Ok(None));
         b.stop(StopReason::Graceful).await.unwrap();
         timeout(BOUND, b.wait_stopped()).await.unwrap();
+        // A holder whose end is final holds nothing, whether or not its
+        // helper has cleared the monitor yet: another actor installs at once.
+        assert!(sys.system_monitor(&a, |d| d, schedule(300)).is_ok());
+        assert_eq!(sys.system_monitor_settings().unwrap().monitor.id(), a.id());
+        a.stop(StopReason::Graceful).await.unwrap();
+        timeout(BOUND, a.wait_stopped()).await.unwrap();
         until("the ended monitor to be cleared", || {
             sys.system_monitor_settings().is_none()
         })

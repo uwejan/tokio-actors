@@ -31,6 +31,8 @@ struct Seen {
     /// The identity of the incarnation's turn clock, which is the caller token
     /// of the wait graph.
     clock: u64,
+    /// Whether the incarnation is sensitive, for its reference.
+    sensitive: bool,
     /// Present while the incarnation's end is not final; an entry without it
     /// is kept only so its live children can name it as their supervisor.
     live: Option<LiveRead>,
@@ -41,7 +43,10 @@ struct LiveRead {
     status: ActorStatus,
     mail: MailView,
     children: usize,
-    in_turn: Option<Duration>,
+    /// One look at the turn clock: the turn in flight with its kind, and the
+    /// counts.
+    turn: crate::actor::incarnation::turn_clock::TurnView,
+    reported_memory: Option<usize>,
     suspended: bool,
     coupling: crate::telemetry::CouplingInfo,
 }
@@ -82,8 +87,8 @@ fn ref_of(
     while let Some(index) = chain.pop() {
         let row = &seen[index];
         let built = match &above {
-            Some(parent) => ActorRef::new_child(row.id.clone(), row.seq, parent),
-            None => ActorRef::new_root(row.id.clone(), row.seq),
+            Some(parent) => ActorRef::new_child(row.id.clone(), row.seq, parent, row.sensitive),
+            None => ActorRef::new_root(row.id.clone(), row.seq, row.sensitive),
         };
         refs[index] = Some(built.clone());
         above = Some(built);
@@ -185,8 +190,13 @@ impl ActorSystem {
 
     /// Makes `monitor` the actor that is told about long turns and long
     /// mailboxes, as Erlang/OTP's `erlang:system_monitor/2` does for its
-    /// monitor process, and returns the settings it replaces. A system has
-    /// one monitor. An empty `config` clears it.
+    /// monitor process. A system has one monitor, held by the incarnation
+    /// that installed it: that actor's own call replaces its own settings and
+    /// returns the ones replaced, and a call for another actor while the
+    /// holder lives answers [`MonitorError::Taken`] and changes nothing, so a
+    /// library and an application on one system never take the monitor from
+    /// each other (Erlang/OTP's call replaces the monitor). An empty `config`
+    /// clears the monitor, whoever holds it.
     ///
     /// The monitor is told through `map`, which turns each report into a
     /// message of the monitor's own type; the message is offered to the
@@ -215,7 +225,12 @@ impl ActorSystem {
     /// warning threshold does, and leaves that threshold and
     /// [`stuck_actors`](Self::stuck_actors) as they were.
     ///
-    /// The monitor is cleared when its actor ends or when it is replaced.
+    /// The monitor is cleared when its actor ends, by
+    /// [`clear_system_monitor`](Self::clear_system_monitor) or by an empty
+    /// `config`. The holder is not told of a clear: it reads
+    /// [`system_monitor_settings`](Self::system_monitor_settings) to see
+    /// whether it still holds the monitor. A restarted monitor actor is a new
+    /// incarnation and installs again.
     ///
     /// # Errors
     /// - [`MonitorError::ZeroEnable`] and [`MonitorError::DisableNotBelowEnable`]
@@ -224,6 +239,8 @@ impl ActorSystem {
     ///   actor of this system;
     /// - [`MonitorError::NoTimeDriver`] when no runtime with the time driver
     ///   is current, since the sampling sleeps on it.
+    /// - [`MonitorError::Taken`] when another live actor holds the monitor,
+    ///   checked last.
     ///
     /// A call that fails leaves the monitor the system had.
     ///
@@ -274,11 +291,12 @@ impl ActorSystem {
                 monitor: identity.actor().clone(),
                 config,
             },
+            mon::Holder(monitor.status_rx()),
             sub,
             inbox.clone(),
             cancel.clone(),
             &self.turn_warning_threshold_nanos,
-        );
+        )?;
         // The sweep offers the monitor's reports; it starts here when the
         // monitor is the first thing that wants it.
         self.ensure_sweep();
@@ -305,16 +323,24 @@ impl ActorSystem {
         crate::telemetry::monitor::settings(self.telemetry_mode())
     }
 
-    /// Clears the system's monitor and returns its settings.
+    /// Clears the system's monitor, whoever holds it, and returns its
+    /// settings. This is the application's own call: after it any actor may
+    /// install a monitor, so code that does not own the system (a library)
+    /// leaves it alone.
     ///
     /// Needs the `telemetry` feature, which is on by default.
     pub fn clear_system_monitor(&self) -> Option<MonitorSettings> {
         crate::telemetry::monitor::clear(self.telemetry_mode(), &self.turn_warning_threshold_nanos)
     }
 
-    /// Turns turn tracking on or off. While it is on, the system counts the
-    /// turns of its actors and flags the turn each one is inside, which is
-    /// what [`is_quiescent`](Self::is_quiescent) and the `in_turn` field of a
+    /// Sets the application's own turn tracking setting. Tracking is on while
+    /// this setting is on or a [hold](Self::hold_turn_tracking) lives, so
+    /// `set_turn_tracking(false)` under a live hold leaves tracking on, and
+    /// [`turn_tracking`](Self::turn_tracking) answering `true` after it means
+    /// a hold lives. While tracking is on, the system counts the turns of its
+    /// actors, sums their length and flags the turn each one is inside, which
+    /// is what [`is_quiescent`](Self::is_quiescent) and the `in_turn`,
+    /// `turn_message`, `turns` and `busy` fields of a
     /// [`snapshot`](Self::snapshot) read. Off by default. Switch it on before
     /// the turns, restart attempts and child deaths it should see: a turn
     /// already in flight when it is switched on is not flagged, and an
@@ -324,8 +350,39 @@ impl ActorSystem {
     pub fn set_turn_tracking(&self, on: bool) {
         self.telemetry
             .0
-            .set_ctl(crate::telemetry::CTL_TRACK_TURNS, on);
+            .set_switch(crate::telemetry::CTL_TRACK_TURNS, on);
         self.telemetry.0.engage_pass();
+    }
+
+    /// Keeps turn tracking on until the returned hold is dropped, whatever
+    /// [`set_turn_tracking`](Self::set_turn_tracking) says meanwhile: the way
+    /// for a reader that does not own the system (an observer in a library, a
+    /// second reader beside the application's) to need the switch without
+    /// switching it off under anyone else. Tracking is on while the
+    /// application's own setting is on or any hold lives; an actor that holds
+    /// one in its value releases it when it ends, a crash included.
+    ///
+    /// ```rust
+    /// use tokio_actors::ActorSystem;
+    ///
+    /// let system = ActorSystem::default();
+    /// let was_on = system.turn_tracking();
+    /// let first = system.hold_turn_tracking();
+    /// let second = system.hold_turn_tracking();
+    /// drop(first);
+    /// assert!(system.turn_tracking(), "the second hold keeps it on");
+    /// drop(second);
+    /// assert_eq!(system.turn_tracking(), was_on);
+    /// ```
+    ///
+    /// Needs the `telemetry` feature, which is on by default.
+    pub fn hold_turn_tracking(&self) -> crate::telemetry::SwitchHold {
+        let hold = self
+            .telemetry
+            .0
+            .hold_switch(crate::telemetry::CTL_TRACK_TURNS);
+        self.telemetry.0.engage_pass();
+        hold
     }
 
     /// Whether turn tracking is on (see
@@ -336,7 +393,10 @@ impl ActorSystem {
         self.telemetry.0.word() & crate::telemetry::CTL_TRACK_TURNS != 0
     }
 
-    /// Turns wait-cycle detection on or off. While it is on, a send made from
+    /// Sets the application's own wait-cycle detection setting. Detection is
+    /// on while this setting is on or a
+    /// [hold](Self::hold_wait_cycle_detection) lives, so setting it off under
+    /// a live hold leaves it on. While it is on, a send made from
     /// inside an actor's hook that has to wait on another actor is recorded
     /// for as long as it waits, and a cycle of such waits raises one
     /// [`WaitCycle`](crate::telemetry::EventKind::WaitCycle) event. Detection
@@ -361,8 +421,22 @@ impl ActorSystem {
     ///
     /// Needs the `telemetry` feature, which is on by default.
     pub fn set_wait_cycle_detection(&self, on: bool) {
-        self.telemetry.0.set_ctl(crate::telemetry::CTL_DEADLOCK, on);
+        self.telemetry
+            .0
+            .set_switch(crate::telemetry::CTL_DEADLOCK, on);
         self.telemetry.0.engage_pass();
+    }
+
+    /// Keeps wait-cycle detection on until the returned hold is dropped,
+    /// whatever [`set_wait_cycle_detection`](Self::set_wait_cycle_detection)
+    /// says meanwhile, as [`hold_turn_tracking`](Self::hold_turn_tracking)
+    /// does for turn tracking.
+    ///
+    /// Needs the `telemetry` feature, which is on by default.
+    pub fn hold_wait_cycle_detection(&self) -> crate::telemetry::SwitchHold {
+        let hold = self.telemetry.0.hold_switch(crate::telemetry::CTL_DEADLOCK);
+        self.telemetry.0.engage_pass();
+        hold
     }
 
     /// Whether wait-cycle detection is on (see
@@ -380,11 +454,18 @@ impl ActorSystem {
     ///
     /// The records are read one after another, each at its own instant, so
     /// the snapshot is not atomic across actors: a queue length and a status
-    /// of two actors may belong to different moments. `in_turn` is filled
-    /// while [`turn tracking`](Self::set_turn_tracking) is on, a turn warning
-    /// threshold is set or the system monitor watches turns, and `waiting_on`
-    /// while
-    /// [`wait-cycle detection`](Self::set_wait_cycle_detection) is on.
+    /// of two actors may belong to different moments. `in_turn` and
+    /// `turn_message` are filled while turns are timed:
+    /// [`turn tracking`](Self::set_turn_tracking) is on, a turn warning
+    /// threshold is set or the system monitor watches turns. `turns` and
+    /// `busy` are filled while turn tracking is on. Within one row these four
+    /// come from one look at the actor's turn: the kind is the kind of the
+    /// turn `in_turn` times, and that turn is not yet in `busy`. An actor
+    /// whose turns end faster than the snapshot can look at them reads as
+    /// between turns, with its counts.
+    /// `waiting_on` is filled while
+    /// [`wait-cycle detection`](Self::set_wait_cycle_detection) is on, and
+    /// `reported_memory` needs no switch.
     ///
     /// The coupling counts of a row ([`monitors`](crate::telemetry::ActorRecord::monitors),
     /// [`monitored_by`](crate::telemetry::ActorRecord::monitored_by),
@@ -406,6 +487,7 @@ impl ActorSystem {
         let mode = self.telemetry_mode();
         let word = mode.word();
         let timed = word & (CTL_WATCHDOG | CTL_TRACK_TURNS) != 0;
+        let counted = word & CTL_TRACK_TURNS != 0;
 
         // One walk of the registry. A shard guard is held only while its
         // entries are read, and what is read under it is atomics, the
@@ -426,15 +508,13 @@ impl ActorSystem {
                 token: record.token_addr(),
                 parent: record.parent_token_addr(),
                 clock: entry.turn_clock.id(),
+                sensitive: record.sys_bits() & crate::actor::incarnation::SYS_SENSITIVE != 0,
                 live: (!ended).then(|| LiveRead {
                     status: entry.status_rx.status(),
                     mail: entry.handle.mail_view(),
                     children: record.children(),
-                    in_turn: if timed {
-                        entry.turn_clock.snapshot().map(|(_, elapsed)| elapsed)
-                    } else {
-                        None
-                    },
+                    turn: entry.turn_clock.view(),
+                    reported_memory: entry.turn_clock.reported_memory(),
                     suspended: record.sys_bits() & crate::actor::incarnation::SYS_SUSPENDED != 0,
                     coupling: crate::telemetry::CouplingInfo::of(record),
                 }),
@@ -498,9 +578,13 @@ impl ActorSystem {
                 priority_len: live.mail.priority_len,
                 priority_capacity: live.mail.priority_capacity,
                 child_count: live.children,
-                in_turn: live.in_turn,
+                in_turn: live.turn.in_turn.filter(|_| timed),
                 waiting_on,
                 suspended: live.suspended,
+                turns: counted.then_some(live.turn.turns),
+                busy: counted.then_some(live.turn.busy),
+                turn_message: live.turn.message.filter(|_| timed),
+                reported_memory: live.reported_memory,
                 coupling: live.coupling,
             });
         }

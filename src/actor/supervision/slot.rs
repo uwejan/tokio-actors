@@ -146,9 +146,17 @@ pub(crate) struct Verdicts {
 }
 
 impl Verdicts {
-    /// Keeps the ticket of the attempt of `child` as `incarnation`.
-    pub(crate) fn keep_ticket(&self, child: &ActorId, incarnation: u64, mut ticket: AttemptTicket) {
+    /// Keeps the ticket of the attempt of `child` as `incarnation`, with
+    /// whether the child's spec is sensitive, for the attempt's event.
+    pub(crate) fn keep_ticket(
+        &self,
+        child: &ActorId,
+        incarnation: u64,
+        sensitive: bool,
+        mut ticket: AttemptTicket,
+    ) {
         ticket.stored = Some((child.clone(), incarnation));
+        ticket.sensitive = sensitive;
         self.tickets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -310,11 +318,20 @@ impl VerdictFlag {
                 .and_then(|identity| identity.actor().parent())
                 .or_else(|| owner.as_ref().map(|identity| identity.actor().clone()))
                 .unwrap_or_else(|| {
-                    ActorRef::new_root(supervisor.clone(), crate::telemetry::UNKNOWN_INCARNATION)
+                    ActorRef::new_root(
+                        supervisor.clone(),
+                        crate::telemetry::UNKNOWN_INCARNATION,
+                        false,
+                    )
                 });
             crate::telemetry::push_for(mode, owner.as_ref(), EventKind::Unresponsive, || {
                 TelemetryEvent::Unresponsive {
-                    child: ActorRef::for_child_of(&supervisor, child.clone(), *incarnation),
+                    child: ActorRef::for_child_of(
+                        &supervisor,
+                        child.clone(),
+                        *incarnation,
+                        record.sys_bits() & crate::actor::incarnation::SYS_SENSITIVE != 0,
+                    ),
                     supervisor,
                     cause: std::borrow::Cow::Borrowed(cause),
                 }
@@ -1454,6 +1471,8 @@ pub(crate) struct AttemptTicket {
     /// The child and incarnation of the attempt once a supervisor stored the
     /// ticket for it: only a stored ticket reports when it drops unsettled.
     stored: Option<(ActorId, u64)>,
+    /// Whether the child's spec is sensitive, told when the ticket is stored.
+    sensitive: bool,
 }
 
 /// The count of one attempt in its supervisor's identity.
@@ -1497,6 +1516,7 @@ impl AttemptTicket {
             record: record.clone(),
             born: mode.armed(EventKind::RestartAttempt).then(Instant::now),
             stored: None,
+            sensitive: false,
         })
     }
 
@@ -1522,6 +1542,7 @@ impl AttemptTicket {
             return;
         };
         let born = self.born;
+        let sensitive = self.sensitive;
         crate::telemetry::with_mode(&self.record, None, |mode| {
             if !mode.armed(EventKind::RestartAttempt) {
                 return;
@@ -1529,7 +1550,12 @@ impl AttemptTicket {
             mode.push_owned(&identity, EventKind::RestartAttempt, || {
                 let supervisor = identity.actor().clone();
                 TelemetryEvent::RestartAttempt {
-                    child: ActorRef::for_child_of(&supervisor, child.clone(), incarnation),
+                    child: ActorRef::for_child_of(
+                        &supervisor,
+                        child.clone(),
+                        incarnation,
+                        sensitive,
+                    ),
                     supervisor,
                     outcome,
                     took: born.map(|born| born.elapsed()).unwrap_or_default(),

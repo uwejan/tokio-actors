@@ -23,6 +23,30 @@ use crate::types::ActorStatusInfo;
 /// panicked.
 const FORMAT_STATUS_PANICKED: &str = "format_status panicked";
 
+/// What the kind of a turn reads when the actor's kind function panicked.
+pub(crate) const MESSAGE_KIND_PANICKED: &str = "panicked";
+
+/// The kind of `message`, from the actor's
+/// [`MESSAGE_KIND`](crate::actor::Actor::MESSAGE_KIND), or `None` for an
+/// actor that names none, which runs nothing here.
+#[inline]
+pub(crate) fn message_kind<A: Actor>(message: &A::Message) -> Option<&'static str> {
+    let kind = A::MESSAGE_KIND?;
+    Some(kind_safely(kind, message))
+}
+
+/// Runs a kind function, which is user code, inside a catch: a panic gives
+/// [`MESSAGE_KIND_PANICKED`] and its payload is dropped inside a catch.
+pub(crate) fn kind_safely<M>(kind: fn(&M) -> &'static str, message: &M) -> &'static str {
+    match catch_sync(|| kind(message)) {
+        Ok(name) => name,
+        Err(payload) => {
+            drop(payload_into_string(payload));
+            MESSAGE_KIND_PANICKED
+        }
+    }
+}
+
 /// The status a `get_status` call is answered with: the counts of
 /// `build_status_info`, the suspension and the actor's own account of its
 /// state. The account is asked first and the answer is built once, so the

@@ -100,7 +100,8 @@
 //!
 //! | Erlang/OTP | Here |
 //! |---|---|
-//! | `erlang:system_monitor` with `long_schedule` and `long_message_queue` | `ActorSystem::system_monitor` with a `MonitorConfig` (`telemetry` feature) |
+//! | `erlang:system_monitor` with `long_schedule` and `long_message_queue` | `ActorSystem::system_monitor` with a `MonitorConfig` (`telemetry` feature); the monitor has one holder, and another actor's install is refused where Erlang/OTP's call replaces the monitor |
+//! | `process_info` `reductions`, `current_function`, `memory` | their nearest counterparts on a snapshot row: `turns` (the callbacks begun) and `busy` (their summed wall-clock length), both under turn tracking, where the VM counts reductions; `turn_message` (the kind of the message the turn in flight handles) where the VM names the function a process runs; `reported_memory` (the size the actor reports with `ActorContext::set_reported_memory`: its own figure, where the VM measures the size of a process) |
 //! | `process_info` links, monitors, label, parent, `message_queue_len`; observer | `ActorSystem::snapshot`, `ActorHandle::mailbox_len`, `Applications::which_applications` |
 //! | `erlang:statistics`, `memory/0`, `system_info/1` | `ActorSystem::actor_ids` with the runtime's own metrics |
 //! | `pg`: scopes, groups, `monitor/2`, `monitor_scope/1` | `ActorSystem::pg`, `ActorSystem::pg_scope`, `PgScope::join`, `PgScope::leave`, `PgScope::members`, `PgScope::members_any`; `ActorContext::monitor_group`, `ActorContext::monitor_scope` |
@@ -118,7 +119,7 @@
 //! | Preemption by reductions | a task yields only at an await, so a turn that never yields holds its worker; long work goes to `spawn_blocking` or `block_in_place` (the README's Blocking Work section) |
 //! | `max_heap_size` and the `large_heap` monitor event | one process shares one heap, so no allocation is counted per actor; the bounded mailbox caps queued messages, and `examples/flood_guard.rs` polls `ActorSystem::snapshot` and stops an actor whose mailbox stays long |
 //! | VM tracing (`erlang:trace`, `trace_pattern`, `dbg`, `seq_trace`) | compiled code cannot be traced call by call at run time; the `telemetry` events and the `sys` trace cover an actor's lifecycle and messages |
-//! | Process internals (`process_info` stack trace, memory, reductions, messages, heap sizes) | a parked future has no stack to read and the queued messages cannot be read in place; `ActorSystem::snapshot` gives lengths and counts |
+//! | Process internals (`process_info` stack trace, messages, heap sizes, a measured memory size) | a parked future has no stack to read, the queued messages cannot be read in place and every actor shares one heap, so no size is measured; `ActorSystem::snapshot` gives lengths, counts and the size an actor reports for itself |
 //! | Hot code loading (`code_change`, `sys:change_code`, appup, relup) | Rust code is compiled ahead of time; a new version is a new build, deployed by restarting |
 //!
 //! ## Needs a network layer

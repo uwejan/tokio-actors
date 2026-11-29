@@ -252,6 +252,31 @@ struct Extras {
     /// Set by `ignore`, read and cleared once by the run loop when
     /// `pre_start` returns `Ok(())`.
     ignore_start: bool,
+    /// The kind of the message the current or last handler turn took, from
+    /// [`Actor::MESSAGE_KIND`](crate::actor::Actor::MESSAGE_KIND): written at
+    /// the start of every handler turn of an actor that sets the constant
+    /// (and by the state machine adapter for an event its engine step
+    /// takes), never by any other actor.
+    turn_message: Option<&'static str>,
+    /// Whether the current handler turn stored its start in the turn clock,
+    /// so a kind named inside the turn is shown to readers on other tasks.
+    turn_timed: bool,
+    /// The handler turn that failed, for the end event and the crash report:
+    /// set where a handler turn ends the actor with a failure, and put back
+    /// after a delivery of the stop whose failure is not the reason.
+    failed_turn: FailedTurn,
+}
+
+/// The `handle` turn whose failure may decide an actor's end: the kind of its
+/// message, for an actor that names kinds, and its number among the callbacks
+/// the turn clock counted, when it was counted. Both are `None` when no such
+/// turn stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FailedTurn {
+    /// The kind of the message the turn took.
+    pub(crate) message: Option<&'static str>,
+    /// The turn's number among the counted callbacks of its incarnation.
+    pub(crate) turn: Option<u64>,
 }
 
 impl Extras {
@@ -270,6 +295,9 @@ impl Extras {
             forwarders_unpolled: false,
             debug: None,
             ignore_start: false,
+            turn_message: None,
+            turn_timed: false,
+            failed_turn: FailedTurn::default(),
         }
     }
 }
@@ -509,11 +537,13 @@ impl<A: Actor> ActorContext<A> {
         let kept = reason.clone();
         if StatusValue::write_reason(&self.status_tx, reason, false) {
             // This writer won the reason: the end event goes to the pump, as
-            // every writer's does.
+            // every writer's does. The run did not reach its end, so no
+            // turn's failure is the reason and the event names no message.
             runtime::emit_actor_ended(
                 self.system_in_hand(),
                 self.stop_lane().abort_record(),
                 &kept,
+                FailedTurn::default(),
             );
         }
     }

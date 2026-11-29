@@ -295,6 +295,22 @@ impl<'a, A: Actor> Sys<'a, A> {
     /// [`allow_state_access`](crate::actor::SpawnBuilder::allow_state_access)
     /// and must not be sensitive.
     ///
+    /// # Ending an actor with a failure, without its state
+    ///
+    /// A test that only needs an actor to end abnormally, to watch its
+    /// supervisor restart it, needs no access to its value:
+    /// `handle.stop(StopReason::Failure(err))` ends the incarnation with that
+    /// failure, as Erlang/OTP's `sys:terminate/2` ends a process with a
+    /// reason. It reads no state, so a sensitive actor accepts it, and
+    /// `ActorError::Panic(text)` gives the end the class of a panic. Unlike a
+    /// closure that panics here, the stop is a request on the actor's stop
+    /// lane: it is taken at the actor's next turn boundary, ahead of its
+    /// queued messages, and is not withdrawn when the caller stops waiting;
+    /// it answers `Ok` to an incarnation that is already stopping; `pre_stop`
+    /// is not asked and `on_stopped` runs; no `Sys` turn fails, and since no
+    /// `handle` turn failed the end names no `last_message` and no
+    /// `failed_turn`.
+    ///
     /// # Errors
     /// - [`SysError::NotAllowed`] and [`SysError::Sensitive`] as for
     ///   [`inspect`](Self::inspect).

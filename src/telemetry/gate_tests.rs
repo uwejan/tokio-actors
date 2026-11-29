@@ -132,7 +132,7 @@ impl Actor for Node {
     async fn on_started(&mut self, ctx: &mut ActorContext<Self>) -> ActorResult<()> {
         let me = super::identity_of(&ctx.resolved_system(), ctx.stop_lane().abort_record())
             .map_or_else(
-                || ActorRef::new_root(ctx.actor_id().clone(), super::UNKNOWN_INCARNATION),
+                || ActorRef::new_root(ctx.actor_id().clone(), super::UNKNOWN_INCARNATION, false),
                 |identity| identity.actor().clone(),
             );
         self.seen.lock().unwrap().push(me);

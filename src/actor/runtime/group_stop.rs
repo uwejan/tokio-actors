@@ -244,6 +244,7 @@ pub(super) fn absorb_records(
         };
         let life = child.lifecycle;
         let name = child.name.as_deref().map(str::to_string);
+        let sensitive = child.spec.sys.sensitive;
         let prune =
             rules::group_member_end(child.spec.restart_type) == rules::MemberEnd::PruneAndRemove;
         let ChildLifecycle::Down { incarnation: n, .. } = life else {
@@ -308,6 +309,7 @@ pub(super) fn absorb_records(
                             ChildEvent {
                                 child_id: id.clone(),
                                 child_name: name,
+                                sensitive,
                                 reason: report.reason,
                                 action: if prune {
                                     SupervisionAction::Removed
@@ -346,6 +348,7 @@ pub(super) fn absorb_records(
                     ChildEvent {
                         child_id: id.clone(),
                         child_name: name,
+                        sensitive,
                         reason,
                         action: if prune {
                             SupervisionAction::Removed
@@ -439,9 +442,10 @@ pub(super) fn owe_report<A: Actor>(
     ctx: &mut ActorContext<A>,
     report: ChildStoppedInternal,
     name: Option<String>,
+    sensitive: bool,
 ) {
     if let Some(sup) = ctx.supervision_mut() {
-        sup.owe(report, name);
+        sup.owe(report, name, sensitive);
     }
 }
 
@@ -463,6 +467,7 @@ pub(super) fn owe_deliveries<A: Actor>(
                     ignored: false,
                 },
                 event.child_name,
+                event.sensitive,
             );
         }
     }

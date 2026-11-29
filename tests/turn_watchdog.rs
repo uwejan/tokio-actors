@@ -354,3 +354,85 @@ async fn stuck_actors_lists_an_actor_stuck_in_on_stopped() {
     assert_eq!(sys.turn_elapsed(handle.id()), None, "gone once it returned");
     assert!(!sys.stuck_actors().iter().any(|(id, _)| id == handle.id()));
 }
+
+/// Turn tracking and wait-cycle detection are shared by every reader of a
+/// system: each stays on while the application's own setting is on or any
+/// hold of it lives. A hold dropped leaves the switch to whatever else keeps
+/// it, the application's `set_..(false)` drops only its own setting, and a
+/// switch the system's config turned on survives a hold made and dropped. A
+/// hold kept in an actor's value is released when the actor ends, a crash
+/// included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_switch_stays_on_while_anything_holds_it() {
+    use tokio_actors::telemetry::SwitchHold;
+
+    type Read = fn(&ActorSystem) -> bool;
+    type Set = fn(&ActorSystem, bool);
+    type Hold = fn(&ActorSystem) -> SwitchHold;
+    let switches: [(&str, Read, Set, Hold); 2] = [
+        (
+            "turn tracking",
+            |sys| sys.turn_tracking(),
+            |sys, on| sys.set_turn_tracking(on),
+            |sys| sys.hold_turn_tracking(),
+        ),
+        (
+            "wait-cycle detection",
+            |sys| sys.wait_cycle_detection(),
+            |sys, on| sys.set_wait_cycle_detection(on),
+            |sys| sys.hold_wait_cycle_detection(),
+        ),
+    ];
+    let plain = ActorSystem::create(uname("switch-holds")).unwrap();
+    let configured = ActorSystem::create_with(
+        uname("switch-config"),
+        SystemConfig::default()
+            .with_turn_tracking()
+            .with_wait_cycle_detection(),
+    )
+    .unwrap();
+    for (name, read, set, hold) in switches {
+        assert!(!read(&plain), "{name}: off by default");
+        let first = hold(&plain);
+        let second = hold(&plain);
+        assert!(read(&plain), "{name}: held");
+        drop(first);
+        assert!(read(&plain), "{name}: one hold is left");
+        set(&plain, false);
+        assert!(read(&plain), "{name}: set(false) under a hold");
+        drop(second);
+        assert!(!read(&plain), "{name}: nothing holds it");
+        set(&plain, true);
+        drop(hold(&plain));
+        assert!(read(&plain), "{name}: the application's setting stands");
+        set(&plain, false);
+        assert!(!read(&plain), "{name}: the application switched it off");
+
+        assert!(read(&configured), "{name}: on by the config");
+        drop(hold(&configured));
+        assert!(read(&configured), "{name}: the config's setting stands");
+
+        let keeper = Keeper(hold(&plain))
+            .spawn()
+            .on_system(&plain)
+            .await
+            .unwrap();
+        assert!(read(&plain), "{name}: held by an actor");
+        assert!(keeper.send(()).await.is_err(), "{name}: the keeper fails");
+        keeper.wait_stopped().await;
+        assert!(!read(&plain), "{name}: the hold ended with its actor");
+    }
+}
+
+/// Keeps a hold of a shared switch in its value and fails at its first
+/// message.
+struct Keeper(#[allow(dead_code)] tokio_actors::telemetry::SwitchHold);
+
+impl Actor for Keeper {
+    type Message = ();
+    type Response = ();
+
+    async fn handle(&mut self, (): (), _ctx: &mut ActorContext<Self>) -> ActorResult<()> {
+        Err(tokio_actors::ActorError::user("the keeper fails"))
+    }
+}

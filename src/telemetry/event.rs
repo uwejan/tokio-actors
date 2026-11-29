@@ -374,6 +374,21 @@ pub enum TelemetryEvent<'a> {
         reason: StopReason,
         /// How long it lived, when the lifetime was recorded.
         lifetime: Option<Duration>,
+        /// The kind of the message whose `handle` turn failed, when that
+        /// failure is the reason the actor ended with, as
+        /// [`Actor::MESSAGE_KIND`](crate::actor::Actor::MESSAGE_KIND) names
+        /// it: the name the crash report prints as `last_message`. `None`
+        /// for every other end, a `Kill` that outranked the failure
+        /// included, and for an actor that names none.
+        last_message: Option<&'static str>,
+        /// The number of that failed `handle` turn among the callbacks of the
+        /// incarnation counted while turn tracking was on (the system's
+        /// `set_turn_tracking` or a hold of it): the number a snapshot row's
+        /// `turns` read while that turn ran. It follows the rule of `last_message` and
+        /// needs no kind: an actor that names none still reports the turn.
+        /// `None` when no failed `handle` turn is the reason, and when
+        /// tracking was off as that turn began.
+        failed_turn: Option<u64>,
     },
     /// A supervisor decided on the death of a child.
     ChildDied {
@@ -455,6 +470,11 @@ pub enum TelemetryEvent<'a> {
         took: Duration,
         /// How the turn ended.
         outcome: TurnOutcome,
+        /// The kind of the message a `handle` turn took, as
+        /// [`Actor::MESSAGE_KIND`](crate::actor::Actor::MESSAGE_KIND) names it
+        /// (`"panicked"` when that function panicked); `None` for every other
+        /// hook and for an actor that names none.
+        message: Option<&'static str>,
     },
     /// A run of back-to-back turns of an actor ended.
     RunFinished {
@@ -550,6 +570,11 @@ pub enum TelemetryEvent<'a> {
         elapsed: Duration,
         /// The threshold it passed.
         threshold: Duration,
+        /// The kind of the message the turn handles, as
+        /// [`Actor::MESSAGE_KIND`](crate::actor::Actor::MESSAGE_KIND) names
+        /// it, read with the turn's start so it is this turn's. `None` for a
+        /// callback that is not `handle` and for an actor that names none.
+        message: Option<&'static str>,
     },
     /// A mailbox reached the monitor's length, or fell back to the lower one
     /// (or its actor ended).
@@ -658,10 +683,14 @@ impl TelemetryEvent<'_> {
                 actor,
                 reason,
                 lifetime,
+                last_message,
+                failed_turn,
             } => TelemetryEvent::ActorEnded {
                 actor: actor.clone(),
                 reason: reason.clone(),
                 lifetime: *lifetime,
+                last_message: *last_message,
+                failed_turn: *failed_turn,
             },
             Self::ChildDied {
                 supervisor,
@@ -718,11 +747,13 @@ impl TelemetryEvent<'_> {
                 hook,
                 took,
                 outcome,
+                message,
             } => TelemetryEvent::TurnFinished {
                 actor: Cow::Owned(actor.as_ref().clone()),
                 hook: *hook,
                 took: *took,
                 outcome: *outcome,
+                message: *message,
             },
             Self::RunFinished { actor, takes, took } => TelemetryEvent::RunFinished {
                 actor: Cow::Owned(actor.as_ref().clone()),
@@ -790,10 +821,12 @@ impl TelemetryEvent<'_> {
                 actor,
                 elapsed,
                 threshold,
+                message,
             } => TelemetryEvent::TurnStuck {
                 actor: actor.clone(),
                 elapsed: *elapsed,
                 threshold: *threshold,
+                message: *message,
             },
             Self::MailboxBacklog {
                 actor,

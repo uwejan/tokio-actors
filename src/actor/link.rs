@@ -911,9 +911,10 @@ fn add_entry<A: Actor>(ctx: &mut ActorContext<A>, spec: Spec) {
     // it ends the task on the forwarder plane, recorded as any forwarder's
     // panic is, in place of unwinding the run loop.
     let clock = ctx.turn_clock();
-    clock.begin();
+    let turn = clock.begin();
     let polled = catch_sync(|| fut.as_mut().poll(&mut cx));
-    clock.end();
+    // Ended as every other turn is, so a counted one adds its length.
+    let _ = clock.end_timed(turn);
     match polled {
         Ok(std::task::Poll::Ready(released)) => {
             ctx.spawn_link_forwarder(id, async move { released });

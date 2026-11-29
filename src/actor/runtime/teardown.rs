@@ -591,6 +591,8 @@ pub(super) async fn stop_all_children<A: Actor>(
 pub(super) struct Collected {
     pub(super) report: ChildStoppedInternal,
     pub(super) name: Option<String>,
+    /// Whether the child's spec is sensitive, read where the name is.
+    pub(super) sensitive: bool,
 }
 
 /// What the final deliveries ended with.

@@ -224,7 +224,7 @@ fn sub_entry(filter: Filter) -> SubEntry {
     let (queue, _rx) = SubQueue::new(4);
     SubEntry {
         id: SubscriptionId(1),
-        watcher: ActorRef::new_root(ActorId::from("sys-options"), 1),
+        watcher: ActorRef::new_root(ActorId::from("sys-options"), 1, false),
         filter,
         queue,
     }

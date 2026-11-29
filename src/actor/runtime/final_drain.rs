@@ -46,6 +46,23 @@ fn collect_report(
         record_collected_end(sup, &report.child_id, report.incarnation);
         return;
     }
+    // The sensitive bit is read from what was recorded for this incarnation
+    // (the event or the note a stop left, both keyed by id and incarnation)
+    // before the spec under the id, which a delete and a new spawn in one
+    // handler may have replaced with another child's.
+    let owed = sup
+        .owed_names
+        .remove(&(report.child_id.clone(), report.incarnation));
+    let sensitive = sup
+        .pending_manual_events
+        .get(&(report.child_id.clone(), report.incarnation))
+        .map(|event| event.sensitive)
+        .or_else(|| owed.as_ref().map(|owed| owed.1))
+        .unwrap_or_else(|| {
+            sup.registry
+                .get(&report.child_id)
+                .is_some_and(|child| child.spec.sys.sensitive)
+        });
     let name = sup
         .registry
         .get(&report.child_id)
@@ -55,12 +72,13 @@ fn collect_report(
                 .get(&(report.child_id.clone(), report.incarnation))
                 .and_then(|event| event.child_name.clone())
         })
-        .or_else(|| {
-            sup.owed_names
-                .remove(&(report.child_id.clone(), report.incarnation))
-        });
+        .or_else(|| owed.and_then(|owed| owed.0));
     record_collected_end(sup, &report.child_id, report.incarnation);
-    out.push(Collected { report, name });
+    out.push(Collected {
+        report,
+        name,
+        sensitive,
+    });
 }
 
 /// As [`collect_report`], for the report a runner returned to the final
@@ -457,7 +475,12 @@ pub(super) async fn final_drain<A: Actor>(
     // The waiters on the status plane run before the first delivery.
     tokio::task::yield_now().await;
     let mut pending: Option<StopReason> = None;
-    for Collected { report, name } in collected {
+    for Collected {
+        report,
+        name,
+        sensitive,
+    } in collected
+    {
         if kill_stored(stop_rx) {
             return FinalOutcome::Killed;
         }
@@ -466,6 +489,7 @@ pub(super) async fn final_drain<A: Actor>(
             child_name: name,
             reason: report.reason,
             action: SupervisionAction::SupervisorStopping,
+            sensitive,
         };
         emit_child_died(ctx, &event, report.incarnation);
         if let Some(sup) = ctx.supervision_mut() {
@@ -527,6 +551,7 @@ pub(super) async fn monitor_drain<A: Actor>(
     ctx: &mut ActorContext<A>,
     stop_rx: &LaneRx,
     accepted: &StopReason,
+    failure_stands: bool,
     turn_clock: &TurnClock,
     mailbox: &mut MailRx<ActorEnvelope<A>>,
     mut priority: Option<&mut mpsc::Receiver<ActorEnvelope<A>>>,
@@ -575,7 +600,8 @@ pub(super) async fn monitor_drain<A: Actor>(
     }
     let mut pending: Option<StopReason> = None;
     let failed = |pending: &Option<StopReason>| {
-        matches!(accepted, StopReason::Failure(_))
+        failure_stands
+            || matches!(accepted, StopReason::Failure(_))
             || matches!(pending, Some(StopReason::Failure(_)))
     };
     let mut queued = queued.into_iter();
@@ -587,8 +613,9 @@ pub(super) async fn monitor_drain<A: Actor>(
             drop_queued(std::iter::once(envelope).chain(queued), ctx);
             return FinalOutcome::Killed;
         }
+        let stood = failed(&pending);
         if let ControlFlow::Break(reason) =
-            dispatch(actor, ctx, envelope, turn_clock, drain, held, None).await
+            deliver_final(actor, ctx, envelope, turn_clock, drain, held, stood).await
         {
             if !failed(&pending) {
                 pending = Some(reason);
@@ -610,7 +637,8 @@ pub(super) async fn monitor_drain<A: Actor>(
                     payload,
                     responder: None,
                 };
-                dispatch(actor, ctx, envelope, turn_clock, drain, held, None).await
+                let stood = failed(&pending);
+                deliver_final(actor, ctx, envelope, turn_clock, drain, held, stood).await
             }
             Some(Err(panic)) => {
                 ctx.finish_monitor(id);
@@ -633,7 +661,7 @@ pub(super) async fn monitor_drain<A: Actor>(
         if let Some(made) = made {
             ctx.finish_monitor(id);
             if let ControlFlow::Break(reason) =
-                deliver_made(actor, ctx, made, turn_clock, drain, held).await
+                deliver_made(actor, ctx, made, turn_clock, drain, held, failed(&pending)).await
             {
                 if !failed(&pending) {
                     pending = Some(reason);
@@ -664,7 +692,7 @@ pub(super) async fn monitor_drain<A: Actor>(
             .and_then(|state| state.exit_message(exit));
         if let Some(made) = made {
             if let ControlFlow::Break(reason) =
-                deliver_made(actor, ctx, made, turn_clock, drain, held).await
+                deliver_made(actor, ctx, made, turn_clock, drain, held, failed(&pending)).await
             {
                 if !failed(&pending) {
                     pending = Some(reason);
@@ -699,6 +727,7 @@ async fn deliver_made<A: Actor>(
     turn_clock: &TurnClock,
     drain: &mut ReplyDrain,
     held: &mut HeldAnswer<A::Response>,
+    stood: bool,
 ) -> ControlFlow<StopReason> {
     match made {
         Ok(payload) => {
@@ -706,10 +735,31 @@ async fn deliver_made<A: Actor>(
                 payload,
                 responder: None,
             };
-            dispatch(actor, ctx, envelope, turn_clock, drain, held, None).await
+            deliver_final(actor, ctx, envelope, turn_clock, drain, held, stood).await
         }
         Err(panic) => fail_with(ctx, ActorError::Panic(panic)),
     }
+}
+
+/// One delivery of the stage through `handle`. Its failure becomes the
+/// actor's exit reason only when no failure stood before it (`stood` is
+/// false), so only then does its turn's kind stay as the end's
+/// `last_message`; any other delivery leaves that kind as it was.
+async fn deliver_final<A: Actor>(
+    actor: &mut A,
+    ctx: &mut ActorContext<A>,
+    envelope: ActorEnvelope<A>,
+    turn_clock: &TurnClock,
+    drain: &mut ReplyDrain,
+    held: &mut HeldAnswer<A::Response>,
+    stood: bool,
+) -> ControlFlow<StopReason> {
+    let kept = ctx.failed_turn();
+    let flow = dispatch(actor, ctx, envelope, turn_clock, drain, held, None).await;
+    if stood || !matches!(flow, ControlFlow::Break(StopReason::Failure(_))) {
+        ctx.keep_failed_turn(kept);
+    }
+    flow
 }
 
 /// Whether a monitor's task took its notice and the stage has not yet found

@@ -161,6 +161,7 @@ fn log_events(sys: &ActorSystem, id: &str, kinds: KindSet) -> Log {
                 hook,
                 took,
                 outcome,
+                message: _,
             } => Got {
                 kind: EventKind::TurnFinished,
                 task,
@@ -351,7 +352,7 @@ enum Helper {
     StartBound,
     /// The late-value drain of a queue that ended with a slot still out.
     LateDrain,
-    /// The system monitor's helper, when another actor replaces its actor.
+    /// The system monitor's helper, when its settings are replaced or cleared.
     Monitor,
     /// The reply helper of a supervisor's `terminate_child` through a
     /// `SupervisorRef`.
@@ -505,12 +506,8 @@ async fn a_helper_end_naming_an_actor_is_counted_in_its_events(helper: Helper) {
                 .unwrap();
         }
         Helper::Monitor => {
-            let other = Probe::default().spawn().on_system(&sys).await.unwrap();
-            let config = super::MonitorConfig {
-                long_schedule: Some(Duration::from_millis(500)),
-                long_message_queue: None,
-            };
-            sys.system_monitor(&other, |_| Msg::Ok, config).unwrap();
+            // Only its holder replaces a monitor: a clear ends its helper.
+            assert!(sys.clear_system_monitor().is_some());
         }
     }
     drop(actor);
@@ -986,5 +983,60 @@ fn an_idle_fire_reports_its_turn_as_the_idle_hook() {
             1,
             "the idle fire is reported once, as returned"
         );
+    });
+}
+
+/// One holder for the system monitor, read from the holder's own status
+/// plane: while the holder lives another incarnation's install is refused,
+/// and once its end is final it refuses nobody, though nothing has cleared
+/// the monitor yet (the install is called directly, with no helper to clear
+/// it).
+#[test]
+fn an_ended_holder_refuses_no_other_monitor() {
+    use super::monitor::{clear, install, Holder, MonitorInbox};
+    use super::{MonitorConfig, MonitorError, MonitorSettings};
+
+    both_flavors(|| async {
+        let sys = ActorSystem::create(unique("holder")).unwrap();
+        let mode = sys.telemetry_mode();
+        let watchdog = std::sync::atomic::AtomicU64::new(0);
+        let config = MonitorConfig {
+            long_schedule: Some(Duration::from_secs(3600)),
+            long_message_queue: None,
+        };
+        let try_install = |handle: &crate::actor::handle::ActorHandle<Probe>, incarnation| {
+            let monitor = ActorRef::new_root(handle.id().clone(), incarnation, false);
+            let (inbox, _reports) = MonitorInbox::new(monitor.clone());
+            install(
+                mode,
+                MonitorSettings {
+                    monitor,
+                    config: config.clone(),
+                },
+                Holder(handle.status_rx()),
+                super::subscription::next_id(mode),
+                inbox,
+                tokio_util::sync::CancellationToken::new(),
+                &watchdog,
+            )
+            .map(|replaced| replaced.is_some())
+        };
+        let first = Probe::default().spawn().on_system(&sys).await.unwrap();
+        let second = Probe::default().spawn().on_system(&sys).await.unwrap();
+        assert_eq!(try_install(&first, 1), Ok(false));
+        assert_eq!(
+            try_install(&second, 2),
+            Err(MonitorError::Taken),
+            "the holder lives"
+        );
+        assert_eq!(try_install(&first, 1), Ok(true), "the holder's own call");
+        first.stop(StopReason::Graceful).await.unwrap();
+        first.wait_stopped().await;
+        assert_eq!(
+            try_install(&second, 2),
+            Ok(true),
+            "an ended holder holds nothing"
+        );
+        clear(mode, &watchdog);
     });
 }

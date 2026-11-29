@@ -18,7 +18,7 @@
 //! observational either way: nothing here ever reads back into the run loop,
 //! raises a stop, or changes how a callback completes.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,22 @@ thread_local! {
     static CLOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What this thread runs once between the two reads of a look, for the
+    /// test of a turn that ends and another that begins there.
+    static MID_VIEW: std::cell::Cell<Option<fn(&TurnClock)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread runs between the two stores of a counted turn's end,
+    /// for the test of what a look finds there.
+    static MID_END: std::cell::Cell<Option<fn(&TurnClock)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// How many times this thread has read the clock through [`now_nanos`], for
 /// tests that assert a path reads none.
 #[cfg(test)]
@@ -62,8 +78,87 @@ pub(crate) fn now_nanos() -> u64 {
     u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// How many kinds of one incarnation a reader tells apart.
+const KINDS_CAP: usize = 64;
+/// The kinds one chunk of the table holds.
+const KINDS_CHUNK: usize = 8;
+/// The bit of the kind word that every timed begin flips: a look that reads
+/// the word twice tells a turn from the one before it even when the clock
+/// gave both the same start.
+const KIND_PHASE: u32 = 1 << 31;
+/// The index a turn stores for a kind past the cap.
+const INDEX_OTHER: u32 = KIND_PHASE - 1;
+/// The word a reader gets for a kind past the cap.
+#[cfg(feature = "telemetry")]
+const KIND_OTHER: &str = "other";
+
+/// The message kinds one incarnation has named, in the order it first named
+/// them. Only the actor's task adds a kind; a slot is written once, so a
+/// reader on another task walks the table without a lock.
+#[derive(Debug, Default)]
+struct Kinds {
+    slots: [OnceLock<&'static str>; KINDS_CHUNK],
+    more: OnceLock<Box<Kinds>>,
+}
+
+impl Kinds {
+    /// The place of `kind` in the table, added when it is new; `None` past
+    /// the cap. Called by the actor's own task only.
+    fn place_of(&self, kind: &'static str) -> Option<u32> {
+        let mut chunk = self;
+        let mut base = 0;
+        loop {
+            for (at, slot) in chunk.slots.iter().enumerate() {
+                let known = slot.get_or_init(|| kind);
+                if known.len() == kind.len()
+                    && (std::ptr::eq(known.as_ptr(), kind.as_ptr()) || *known == kind)
+                {
+                    return u32::try_from(base + at).ok();
+                }
+            }
+            base += KINDS_CHUNK;
+            if base >= KINDS_CAP {
+                return None;
+            }
+            chunk = chunk.more.get_or_init(Box::default);
+        }
+    }
+
+    /// The kind at `place`, when the table holds one there.
+    #[cfg(feature = "telemetry")]
+    fn at(&self, place: u32) -> Option<&'static str> {
+        let mut place = usize::try_from(place).ok()?;
+        let mut chunk = self;
+        while place >= KINDS_CHUNK {
+            chunk = chunk.more.get()?;
+            place -= KINDS_CHUNK;
+        }
+        chunk.slots[place].get().copied()
+    }
+}
+
+/// What one look reads of an actor's clock: every value belongs to the same
+/// moment between two of the actor's turn boundaries.
+#[cfg(feature = "telemetry")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TurnView {
+    /// The raw token of the turn in flight; `0` when none is.
+    pub(crate) token: u64,
+    /// How long the turn in flight has run.
+    pub(crate) in_turn: Option<Duration>,
+    /// The message kind of the turn in flight, when it is a `handle` turn of
+    /// an actor that names kinds.
+    pub(crate) message: Option<&'static str>,
+    /// The turns begun while turns were counted, the one in flight included.
+    pub(crate) turns: u64,
+    /// The summed length of the counted turns that have ended.
+    pub(crate) busy: Duration,
+}
+
 /// The cells of one actor's clock: the identity the wait graph names the
-/// actor by, the start of the turn in flight and the turns begun.
+/// actor by, the start of the turn in flight, the turns begun and their
+/// summed length, the message kind of the turn in flight and the size the
+/// actor reported for itself.
 #[derive(Debug, Default)]
 struct TurnCell {
     /// The actor's incarnation number, fixed at the spawn (see
@@ -75,6 +170,21 @@ struct TurnCell {
     started: AtomicU64,
     /// The turns begun while turns are counted.
     turns: AtomicU64,
+    /// The summed length, in nanoseconds, of the counted turns that have
+    /// ended. Written after the turn's start is cleared, so no reader holds
+    /// one turn both in flight and in this sum.
+    busy: AtomicU64,
+    /// The kind word. Below [`KIND_PHASE`]: one plus the place, in `kinds`,
+    /// of the message kind of the turn in flight, `0` when that turn names
+    /// none. Every begin that stores a start stores `0` there first and flips
+    /// the phase bit.
+    message: AtomicU32,
+    /// The kinds this incarnation has named, made at its first timed turn
+    /// that names one.
+    kinds: OnceLock<Box<Kinds>>,
+    /// One plus the size, in bytes, the actor reported for itself; `0` until
+    /// it reports.
+    reported: AtomicU64,
 }
 
 /// The control bits that make a turn write its start into the cell.
@@ -102,6 +212,13 @@ impl TurnMode {
     #[inline(always)]
     pub(crate) fn is_idle(self) -> bool {
         self.0 == 0
+    }
+
+    /// Whether the turn stored its start, so readers on other tasks see it
+    /// in flight.
+    #[inline(always)]
+    pub(crate) fn stored(self) -> bool {
+        self.0 & FLAG_STORED != 0
     }
 
     /// Whether turns are counted and flagged in flight.
@@ -244,11 +361,55 @@ impl TurnClock {
                 let begun = self.cell.turns.load(Ordering::Relaxed);
                 self.cell
                     .turns
-                    .store(begun.wrapping_add(1), Ordering::Relaxed);
+                    .store(begun.wrapping_add(1), Ordering::Release);
             }
-            self.cell.started.store(t0, Ordering::Relaxed);
+            // No kind yet: a callback that is not `handle` names none, and
+            // `handle` names its own after this. Every store of a begin is a
+            // `Release`, after the `Release` that cleared the turn before: a
+            // reader that sees any of them sees that clear too, so it never
+            // joins this turn's count or cleared kind to the earlier start.
+            // The start is stored last.
+            let phase = !self.cell.message.load(Ordering::Relaxed) & KIND_PHASE;
+            self.cell.message.store(phase, Ordering::Release);
+            self.cell.started.store(t0, Ordering::Release);
         }
         TurnMode(flags | t0)
+    }
+
+    /// Names the message of the turn in flight for a reader on another task.
+    /// Called by the actor's own task, inside a turn that stored its start
+    /// ([`TurnMode::stored`]); a turn that is not timed never calls it.
+    #[inline(never)]
+    pub(crate) fn show_message(&self, kind: Option<&'static str>) {
+        let index = match kind {
+            None => 0,
+            Some(kind) => {
+                let kinds = self.cell.kinds.get_or_init(Box::default);
+                kinds
+                    .place_of(kind)
+                    .map_or(INDEX_OTHER, |place| place.saturating_add(1))
+            }
+        };
+        // The task's own word: the begin of this turn set its phase.
+        let phase = self.cell.message.load(Ordering::Relaxed) & KIND_PHASE;
+        self.cell.message.store(phase | index, Ordering::Release);
+    }
+
+    /// Records the size the actor reports for itself.
+    pub(crate) fn report_memory(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        self.cell
+            .reported
+            .store(bytes.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// The size the actor last reported for itself, when it reported one.
+    #[cfg(feature = "telemetry")]
+    pub(crate) fn reported_memory(&self) -> Option<usize> {
+        match self.cell.reported.load(Ordering::Relaxed) {
+            0 => None,
+            stored => Some(usize::try_from(stored - 1).unwrap_or(usize::MAX)),
+        }
     }
 
     /// Ends the turn `mode` began: clears the start `begin` stored, if it
@@ -257,15 +418,39 @@ impl TurnClock {
     /// at most.
     #[inline]
     pub(crate) fn end_timed(&self, mode: TurnMode) -> Option<Duration> {
-        if mode.0 & FLAG_STORED != 0 {
-            self.cell.started.store(0, Ordering::Relaxed);
-        }
-        if mode.t0() == 0 || mode.0 & FLAG_FINISHED == 0 {
+        if mode.is_idle() {
             return None;
         }
-        Some(Duration::from_nanos(
-            now_nanos().saturating_sub(mode.t0() - 1),
-        ))
+        self.end_flagged(mode)
+    }
+
+    /// The part of [`end_timed`](Self::end_timed) that runs only for a turn
+    /// whose start found something that asks for the clock. A counted turn
+    /// adds its length to the busy time after its start is cleared, so a
+    /// reader that still sees the turn in flight has not seen it in the sum.
+    #[inline(never)]
+    fn end_flagged(&self, mode: TurnMode) -> Option<Duration> {
+        let counted = mode.0 & FLAG_TRACKS != 0;
+        let finished = mode.0 & FLAG_FINISHED != 0;
+        let took = (mode.t0() != 0 && (counted || finished))
+            .then(|| now_nanos().saturating_sub(mode.t0() - 1));
+        // The start is cleared before the length is added: a look that still
+        // finds the turn in flight has not found it in the sum.
+        if mode.0 & FLAG_STORED != 0 {
+            self.cell.started.store(0, Ordering::Release);
+        }
+        #[cfg(test)]
+        if let Some(look) = MID_END.with(std::cell::Cell::get) {
+            look(self);
+        }
+        if let (true, Some(took)) = (counted, took) {
+            // Single writer: the task that runs the turns.
+            let busy = self.cell.busy.load(Ordering::Relaxed);
+            self.cell
+                .busy
+                .store(busy.saturating_add(took), Ordering::Release);
+        }
+        took.filter(|_| finished).map(Duration::from_nanos)
     }
 
     /// The caller token a hook polls under: the identity of this clock when
@@ -290,7 +475,7 @@ impl TurnClock {
     /// the watchdog is off.
     pub(crate) fn end(&self) {
         if self.cell.started.load(Ordering::Relaxed) != 0 {
-            self.cell.started.store(0, Ordering::Relaxed);
+            self.cell.started.store(0, Ordering::Release);
         }
     }
 
@@ -332,6 +517,60 @@ impl TurnClock {
         let started_nanos = token - 1;
         let elapsed = Duration::from_nanos(now_nanos().saturating_sub(started_nanos));
         Some((token, elapsed))
+    }
+
+    /// One look at the clock for a snapshot row or the sweep. The start and
+    /// the kind word are loaded before and after the other cells, and the
+    /// look is kept only when both pairs agree, so the kind and the counts
+    /// belong to the turn the start names: a kind never comes from another
+    /// turn (the word's phase tells two turns apart even when the clock gave
+    /// both one start), and a turn in flight is not yet in the busy time. An
+    /// actor whose turns are shorter than a look reads as between turns, with
+    /// its counts.
+    #[cfg(feature = "telemetry")]
+    pub(crate) fn view(&self) -> TurnView {
+        const LOOKS: usize = 4;
+        for _ in 0..LOOKS {
+            let token = self.cell.started.load(Ordering::Acquire);
+            let word = self.cell.message.load(Ordering::Acquire);
+            let turns = self.cell.turns.load(Ordering::Acquire);
+            let busy = self.cell.busy.load(Ordering::Acquire);
+            #[cfg(test)]
+            if let Some(between) = MID_VIEW.with(std::cell::Cell::take) {
+                between(self);
+            }
+            if self.cell.started.load(Ordering::Acquire) != token
+                || self.cell.message.load(Ordering::Acquire) != word
+            {
+                continue;
+            }
+            let index = word & !KIND_PHASE;
+            let busy = Duration::from_nanos(busy);
+            if token == 0 {
+                return TurnView {
+                    turns,
+                    busy,
+                    ..TurnView::default()
+                };
+            }
+            let message = match index {
+                0 => None,
+                INDEX_OTHER => Some(KIND_OTHER),
+                index => self.cell.kinds.get().and_then(|kinds| kinds.at(index - 1)),
+            };
+            return TurnView {
+                token,
+                in_turn: Some(Duration::from_nanos(now_nanos().saturating_sub(token - 1))),
+                message,
+                turns,
+                busy,
+            };
+        }
+        TurnView {
+            turns: self.cell.turns.load(Ordering::Acquire),
+            busy: Duration::from_nanos(self.cell.busy.load(Ordering::Acquire)),
+            ..TurnView::default()
+        }
     }
 }
 
@@ -391,6 +630,31 @@ pub(crate) fn push_turn(
     hook: HookKind,
     outcome: TurnOutcome,
 ) {
+    push_turn_of(record, mode, took, hook, None, outcome);
+}
+
+/// Queues the `TurnFinished` event of a `handle` turn, with the kind of the
+/// message it took, when a sink took the kind then.
+#[inline]
+pub(crate) fn push_handle_turn(
+    record: &IncarnationRef,
+    mode: TurnMode,
+    took: Option<Duration>,
+    message: Option<&'static str>,
+    outcome: TurnOutcome,
+) {
+    push_turn_of(record, mode, took, HookKind::Handle, message, outcome);
+}
+
+#[inline]
+fn push_turn_of(
+    record: &IncarnationRef,
+    mode: TurnMode,
+    took: Option<Duration>,
+    hook: HookKind,
+    message: Option<&'static str>,
+    outcome: TurnOutcome,
+) {
     if !mode.armed(EventKind::TurnFinished) {
         return;
     }
@@ -400,6 +664,7 @@ pub(crate) fn push_turn(
             hook,
             took: took.unwrap_or_default(),
             outcome,
+            message,
         }
     });
 }
@@ -424,5 +689,135 @@ mod tests {
     /// A clock whose watchdog is on, for tests that exercise actual timing.
     fn timed_clock() -> TurnClock {
         TurnClock::timed()
+    }
+
+    /// What every actor holds for its clock and what every event holds for
+    /// its actor keep their size: the cell is five words, a table slot and
+    /// the index, and a reference is an id, a number, a chain and the bit.
+    #[test]
+    fn the_cell_and_the_reference_keep_their_size() {
+        assert_eq!(std::mem::size_of::<TurnCell>(), 64);
+        assert_eq!(std::mem::size_of::<crate::telemetry::ActorRef>(), 40);
+    }
+
+    /// One look belongs to one turn. The writer is stepped by hand: a turn
+    /// in flight is counted and is not yet in the busy time, its kind shows
+    /// only after the turn named it, a callback that names none shows none
+    /// from its first store on, an ended turn's length is in the sum, and a
+    /// turn that was not counted adds nothing. Past the cap a kind reads as
+    /// the one word the table keeps for the rest.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn a_look_belongs_to_one_turn() {
+        let mode = Mode::new();
+        mode.set_ctl(CTL_TRACK_TURNS, true);
+        let clock = TurnClock::new(mode.clone());
+        assert_eq!(clock.view(), TurnView::default(), "between turns");
+
+        // A `handle` turn that names its kind after it began.
+        let turn = clock.begin();
+        assert!(turn.stored() && turn.tracks());
+        let begun = clock.view();
+        assert!(begun.in_turn.is_some());
+        assert_eq!(
+            (begun.turns, begun.message, begun.busy),
+            (1, None, Duration::ZERO),
+            "begun: counted, not named, not summed"
+        );
+        clock.show_message(Some("first"));
+        assert_eq!(clock.view().message, Some("first"));
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(
+            clock.end_timed(turn),
+            None,
+            "no sink takes the turn's event"
+        );
+        let idle = clock.view();
+        assert_eq!((idle.in_turn, idle.message, idle.turns), (None, None, 1));
+        assert!(
+            idle.busy >= Duration::from_millis(2),
+            "the ended turn is summed"
+        );
+
+        // Between the two stores of a counted turn's end, a look finds the
+        // turn neither in flight and summed, nor summed twice.
+        MID_END.with(|hook| {
+            hook.set(Some(|clock| {
+                let mid = clock.view();
+                assert_eq!(mid.in_turn, None, "the start is cleared first");
+                assert!(mid.busy < Duration::from_millis(40), "not yet summed");
+            }));
+        });
+        let before = clock.view().busy;
+        let outer = Instant::now();
+        let turn = clock.begin();
+        std::thread::sleep(Duration::from_millis(50));
+        clock.end_timed(turn);
+        let outer = outer.elapsed();
+        MID_END.with(|hook| hook.set(None));
+        let idle = clock.view();
+        let added = idle.busy - before;
+        assert!(added >= Duration::from_millis(50), "summed after the end");
+        assert!(added <= outer, "summed once: {added:?} of {outer:?}");
+
+        // A turn ends and the next begins between the two reads of a look,
+        // and the clock gives both the same start: the look does not join the
+        // first turn's kind to the second, which names none.
+        let first = clock.begin();
+        clock.show_message(Some("first"));
+        let same_start = clock.cell.started.load(Ordering::Relaxed);
+        MID_VIEW.with(|hook| {
+            hook.set(Some(|clock| {
+                let token = clock.cell.started.load(Ordering::Relaxed);
+                clock.end();
+                clock.begin();
+                clock.cell.started.store(token, Ordering::Release);
+            }));
+        });
+        let look = clock.view();
+        assert_eq!(look.token, same_start, "the second turn has the same start");
+        assert_eq!(look.message, None, "the second turn names no kind");
+        let _ = first;
+        clock.end();
+
+        // A callback that names none: the earlier kind never shows as its own.
+        let hook = clock.begin();
+        let inside = clock.view();
+        assert_eq!((inside.turns, inside.message), (5, None));
+        assert_eq!(inside.busy, idle.busy, "a turn in flight is not in the sum");
+        clock.end_timed(hook);
+
+        // The table tells 64 kinds apart, by text, and one word past that.
+        let turn = clock.begin();
+        for n in 0..KINDS_CAP + 2 {
+            let kind: &'static str = Box::leak(format!("kind-{n}").into_boxed_str());
+            clock.show_message(Some(kind));
+            let again: &'static str = Box::leak(format!("kind-{n}").into_boxed_str());
+            clock.show_message(Some(again));
+            // "first" took the first place.
+            let want = if n + 1 < KINDS_CAP { kind } else { KIND_OTHER };
+            assert_eq!(clock.view().message, Some(want), "kind {n}");
+        }
+        clock.show_message(None);
+        assert_eq!(clock.view().message, None);
+        clock.end_timed(turn);
+
+        // A timed turn that is not counted adds to neither count.
+        mode.set_ctl(CTL_TRACK_TURNS, false);
+        mode.set_ctl(CTL_WATCHDOG, true);
+        let counted = clock.view();
+        let turn = clock.begin();
+        assert!(turn.stored() && !turn.tracks());
+        assert!(clock.view().in_turn.is_some());
+        clock.end_timed(turn);
+        let after = clock.view();
+        assert_eq!((after.turns, after.busy), (counted.turns, counted.busy));
+
+        // A size the actor reports is kept as given.
+        assert_eq!(clock.reported_memory(), None);
+        clock.report_memory(0);
+        assert_eq!(clock.reported_memory(), Some(0));
+        clock.report_memory(4096);
+        assert_eq!(clock.reported_memory(), Some(4096));
     }
 }

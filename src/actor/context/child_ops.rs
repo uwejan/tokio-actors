@@ -769,10 +769,11 @@ impl<A: Actor> ActorContext<A> {
     ) -> Option<RestartFn> {
         let sup = self.supervision_mut()?;
         let pool = matches!(sup.config.strategy, RestartStrategy::SimpleOneForOne);
-        let (restart_type, child_name) = sup.registry.get(id).map(|child| {
+        let (restart_type, child_name, child_sensitive) = sup.registry.get(id).map(|child| {
             (
                 child.spec.restart_type,
                 child.name.as_deref().map(str::to_string),
+                child.spec.sys.sensitive,
             )
         })?;
         // A member the pending group restarts, and not released by a
@@ -806,6 +807,7 @@ impl<A: Actor> ActorContext<A> {
                 child_name,
                 reason,
                 action,
+                sensitive: child_sensitive,
             },
         );
         if outcome.initiate {

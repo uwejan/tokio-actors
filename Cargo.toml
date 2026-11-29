@@ -1,6 +1,6 @@
 [package]
 name = "tokio-actors"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.85"
 description = "An OTP-style actor runtime for Rust: supervision, lifecycle and crash semantics traced to Erlang/OTP, with the known departures listed in the README"
@@ -61,6 +61,18 @@ required-features = ["telemetry"]
 [[example]]
 name = "sys_telemetry"
 required-features = ["telemetry", "sys"]
+
+[[example]]
+name = "telemetry_observer"
+required-features = ["telemetry"]
+
+[[example]]
+name = "actor_load"
+required-features = ["telemetry"]
+
+[[example]]
+name = "system_monitor"
+required-features = ["telemetry"]
 
 [[test]]
 name = "abort_profile"

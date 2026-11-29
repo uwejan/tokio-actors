@@ -12,9 +12,9 @@
 //! Under the default profile the target only prints a note and exits 0.
 //!
 //! A panic in a closure given to `Sys::inspect`, `Sys::replace_state` or
-//! `Sys::install`, or in an actor's `format_status`, ends the process under
-//! this profile too: the catch that turns it into `SysError::Callback` or a
-//! placeholder needs unwinding.
+//! `Sys::install`, in an actor's `format_status`, or in its `MESSAGE_KIND`
+//! function, ends the process under this profile too: the catch that turns it
+//! into `SysError::Callback` or a placeholder needs unwinding.
 //!
 //! A telemetry handler attached with `attach_telemetry` is called without a
 //! catch under this profile: a panic of the handler ends the process, as a
@@ -190,6 +190,15 @@ mod checks {
                     did_not_write: NO_REPORT,
                 }),
                 run: a_format_status_panic_ends_the_process,
+            },
+            Case {
+                name: "a_message_kind_panic_ends_the_process_and_reports_to_no_actor",
+                kind: Kind::InChild(Child {
+                    ends: Ends::Aborted,
+                    wrote: &["MARK kind", "message kind panic"],
+                    did_not_write: NO_REPORT,
+                }),
+                run: a_message_kind_panic_ends_the_process,
             },
             Case {
                 name: "a_stack_overflow_ends_the_process_and_reports_to_no_actor",
@@ -582,10 +591,14 @@ mod checks {
         ReplaceState,
         Install,
         FormatStatus,
+        MessageKind,
     }
 
     /// Set to make the victim's `format_status` panic.
     static FORMAT_STATUS_PANICS: AtomicBool = AtomicBool::new(false);
+
+    /// Set to make the victim's `MESSAGE_KIND` function panic.
+    static MESSAGE_KIND_PANICS: AtomicBool = AtomicBool::new(false);
 
     /// A supervised child whose handler ends the process in the way a message
     /// names, and that would write a line if its `on_stopped` ran.
@@ -610,6 +623,14 @@ mod checks {
     impl Actor for Victim {
         type Message = Trigger;
         type Response = ();
+
+        const MESSAGE_KIND: Option<fn(&Trigger) -> &'static str> = Some(|_| {
+            if MESSAGE_KIND_PANICS.load(Ordering::SeqCst) {
+                mark("kind");
+                panic!("message kind panic");
+            }
+            "trigger"
+        });
 
         async fn handle(
             &mut self,
@@ -735,6 +756,13 @@ mod checks {
                     FORMAT_STATUS_PANICS.store(true, Ordering::SeqCst);
                     victim.get_status().await.map_err(|err| err.to_string())?;
                 }
+                Action::MessageKind => {
+                    MESSAGE_KIND_PANICS.store(true, Ordering::SeqCst);
+                    victim
+                        .notify(Trigger::Nothing)
+                        .await
+                        .map_err(|err| format!("the trigger was not accepted: {err}"))?;
+                }
             }
             timeout(EVENT_BOUND, victim.wait_stopped())
                 .await
@@ -777,6 +805,10 @@ mod checks {
 
     fn a_format_status_panic_ends_the_process() -> CaseResult {
         end_the_process_from(Action::FormatStatus)
+    }
+
+    fn a_message_kind_panic_ends_the_process() -> CaseResult {
+        end_the_process_from(Action::MessageKind)
     }
 
     // Cases that run in this process

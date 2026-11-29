@@ -14,10 +14,10 @@ use super::{
     advance_stop_queue, answer_status, await_strict_children, chain_after, check_verdicts,
     continue_chain, defer_armed, deliver, dispatch_one, finish_turn, fire_idle, flow_of,
     fp_skip_step, hand_back, hand_back_idle, handle_child_stopped, handle_restart_outcome,
-    kill_stored, lane_changed, mail_or_idle, next_supervision_event, open_signal, poll_now,
-    recv_optional, requeue, settle, turn_done_hot, undelivered_panic, upper_idle, AbortReason,
-    CaughtDrop, End, HeldAnswer, LoopEnd, QueueSlot, ReplyDrain, SlotHold, StrictOutcome,
-    SupervisionEvent, TurnEnd, Wake, TURN_QUANTUM,
+    handle_turn_failed, kill_stored, lane_changed, mail_or_idle, next_supervision_event,
+    open_signal, poll_now, recv_optional, requeue, settle, turn_done_hot, undelivered_panic,
+    upper_idle, AbortReason, CaughtDrop, End, HeldAnswer, LoopEnd, QueueSlot, ReplyDrain, SlotHold,
+    StrictOutcome, SupervisionEvent, TurnEnd, Wake, TURN_QUANTUM,
 };
 use crate::actor::context::ActorContext;
 use crate::actor::envelope::{Envelope, SystemMessage};
@@ -33,6 +33,7 @@ use crate::actor::supervision::rules::{init_kill_check, InitStep};
 use crate::actor::sys_loop::is_suspended;
 #[cfg(feature = "sys")]
 use crate::actor::sys_serve;
+use crate::actor::sys_state::message_kind;
 use crate::actor::{sys_state, Actor, ActorEnvelope};
 use crate::error::ActorError;
 use crate::system::RegistryGuard;
@@ -478,11 +479,20 @@ async fn run_loop<A: Actor>(parts: Box<RunParts<A>>) -> End<A> {
                     let mut responder = AnswerHold::new(responder);
                     ctx.clear_self_stop();
                     let turn = turn_clock.begin();
+                    // The kind of the message, for an actor that names kinds:
+                    // computed inside the turn, before the handler takes the
+                    // message by value, and kept in the context, so no local
+                    // of it is held across the handler's await. An actor that
+                    // names none runs nothing here.
+                    let kind = message_kind::<A>(&payload);
+                    if A::MESSAGE_KIND.is_some() {
+                        ctx.set_turn_message_at(kind, turn.stored());
+                    }
                     // The debug state, when the actor has any option on: the
                     // message is counted and logged inside the turn. An actor
                     // with none pays this one test.
                     if let Some(state) = ctx.debug_mut() {
-                        state.message_in(responder.is_some(), false);
+                        state.message_in(responder.is_some(), false, kind);
                     }
                     // The reply of a handler that returned `Ok` leaves the
                     // poll by itself and is all the turn reads back. Any
@@ -531,13 +541,7 @@ async fn run_loop<A: Actor>(parts: Box<RunParts<A>>) -> End<A> {
                                     TurnEnd::Next
                                 }
                                 Some(payload) => {
-                                    push_turn(
-                                        ctx.stop_lane().abort_record(),
-                                        turn,
-                                        took,
-                                        HookKind::Handle,
-                                        TurnOutcome::Panicked,
-                                    );
+                                    handle_turn_failed(ctx, turn, took, TurnOutcome::Panicked);
                                     settle(undelivered_panic(ctx, payload), &mut stop_reason)
                                 }
                             }

@@ -211,6 +211,16 @@ pub(super) fn take_chain_order(sup: &mut SupervisionState) -> Option<ChainStart>
     }
 }
 
+/// Whether the spec the supervisor behind `ctx` holds for `child` is
+/// sensitive; `false` when it holds none. Read where the child's name is
+/// read, before a decision can remove the spec, so the events of a child's
+/// end say whose reason they carry.
+pub(super) fn child_is_sensitive<A: Actor>(ctx: &ActorContext<A>, child: &ActorId) -> bool {
+    ctx.supervision_ref()
+        .and_then(|sup| sup.registry.get(child))
+        .is_some_and(|child| child.spec.sys.sensitive)
+}
+
 /// Queues the death event of the child incarnation `incarnation`, with the
 /// decision the event carries: the supervisor's own identity names the
 /// supervisor (its id read as a root with incarnation 0 when it was spawned
@@ -236,7 +246,12 @@ pub(super) fn emit_child_died<A: Actor>(
             );
             crate::telemetry::push_for(mode, owner.as_ref(), EventKind::ChildDied, || {
                 TelemetryEvent::ChildDied {
-                    child: ActorRef::for_child_of(&supervisor, event.child_id.clone(), incarnation),
+                    child: ActorRef::for_child_of(
+                        &supervisor,
+                        event.child_id.clone(),
+                        incarnation,
+                        event.sensitive,
+                    ),
                     supervisor,
                     reason: event.reason.clone(),
                     decision: event.action,
@@ -253,6 +268,7 @@ pub(super) fn emit_restart_budget<A: Actor>(
     ctx: &ActorContext<A>,
     child: &ActorId,
     incarnation: u64,
+    sensitive: bool,
     charge: &BudgetCharge,
 ) {
     // The charge that exhausts the budget is the one the supervisor does not
@@ -280,7 +296,12 @@ pub(super) fn emit_restart_budget<A: Actor>(
             );
             crate::telemetry::push_for(mode, owner.as_ref(), EventKind::RestartBudget, || {
                 TelemetryEvent::RestartBudget {
-                    child: ActorRef::for_child_of(&supervisor, child.clone(), incarnation),
+                    child: ActorRef::for_child_of(
+                        &supervisor,
+                        child.clone(),
+                        incarnation,
+                        sensitive,
+                    ),
                     supervisor,
                     used: charge.used,
                     max: charge.max,

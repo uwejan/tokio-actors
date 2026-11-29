@@ -14,6 +14,7 @@
 //!   automatic restart, debug for a `spawn_child` or `restart_child` that
 //!   succeeds (supervisor.erl `progress` reports).
 
+use crate::actor::context::FailedTurn;
 use crate::actor::incarnation::TurnClock;
 use crate::actor::incarnation::{IncarnationRef, SYS_SENSITIVE};
 use crate::actor::sys::DebugEntry;
@@ -38,6 +39,12 @@ pub(crate) struct CrashText {
     pub(crate) log: Vec<DebugEntry>,
     /// Whether the actor is sensitive: the log's entries print no reason.
     pub(crate) sensitive: bool,
+    /// The kind of the message whose handler turn failed, when the actor
+    /// names kinds (Erlang/OTP's "Last message in").
+    pub(crate) last_message: Option<&'static str>,
+    /// The number of that turn among the callbacks the incarnation's turn
+    /// clock counted, when it was counted.
+    pub(crate) failed_turn: Option<u64>,
 }
 
 /// Whether an actor that ended with `reason` gets a crash report: a failure,
@@ -59,12 +66,13 @@ pub(crate) fn crash_text<A: Actor>(
     reason: &StopReason,
     record: &IncarnationRef,
     ring: Option<&[DebugEntry]>,
+    failed: FailedTurn,
     clock: &TurnClock,
 ) -> Option<CrashText> {
     if !crash_reported(reason) {
         return None;
     }
-    crash_text_reported(actor, record, ring, clock)
+    crash_text_reported(actor, record, ring, failed, clock)
 }
 
 /// The rest of [`crash_text`] for an end that gets a report: kept out of
@@ -74,6 +82,7 @@ fn crash_text_reported<A: Actor>(
     actor: Option<&A>,
     record: &IncarnationRef,
     ring: Option<&[DebugEntry]>,
+    failed: FailedTurn,
     clock: &TurnClock,
 ) -> Option<CrashText> {
     if !caught_log!(@enabled ERROR, CRASH_TARGET) {
@@ -87,6 +96,8 @@ fn crash_text_reported<A: Actor>(
         state,
         log: ring.map(<[DebugEntry]>::to_vec).unwrap_or_default(),
         sensitive,
+        last_message: failed.message,
+        failed_turn: failed.turn,
     })
 }
 
@@ -125,6 +136,8 @@ fn write_crash_log(
         incarnation = fields.incarnation(),
         system = fields.system(),
         reason = %fields.reason_text(reason),
+        last_message = crash.last_message,
+        failed_turn = crash.failed_turn,
         state = crash.state.as_deref(),
         log = %render_log(&crash.log, crash.sensitive),
         "the actor crashed"
@@ -341,6 +354,7 @@ mod tests {
                 event: DebugEvent::MessageIn {
                     reply_expected: false,
                     priority: false,
+                    kind: None,
                 },
             },
             DebugEntry {
@@ -358,6 +372,8 @@ mod tests {
                 state: None,
                 log: entries(),
                 sensitive,
+                last_message: None,
+                failed_turn: None,
             };
             let fields = crate::telemetry::LogFields::default();
             let reason = StopReason::Failure(crate::ActorError::user("hidden"));

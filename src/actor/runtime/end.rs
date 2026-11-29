@@ -10,7 +10,7 @@ use super::{
     AbortReason, CaughtDrop, FinalOutcome, HeldAnswer, HookOutcome, Owner, QueueSlot, ReplyDrain,
     SlotHold, TaskMarker, Teardown,
 };
-use crate::actor::context::ActorContext;
+use crate::actor::context::{ActorContext, FailedTurn};
 use crate::actor::incarnation::turn_clock::{push_run, push_turn, TurnGuard};
 use crate::actor::incarnation::{
     IncarnationRef, LaneRx, StatusTx, StatusValue, SubtreeHold, SystemPlane,
@@ -162,13 +162,14 @@ impl<A: Actor> End<A> {
             self.late_panics(end_panic, &owner);
             let kill_cause = self.seal();
             self.answer_held(&owner);
-            let (cause_reason, fields) = self.write_reason(kill_cause);
+            let failed = self.deciding_turn();
+            let (cause_reason, fields) = self.write_reason(kill_cause, failed);
             self.answer_ack(&owner, &fields);
             // Below this point `stop_reason` still says `Kill` for the
             // classifications that read the kind of the end (the init ack, the
             // crash report), and the cause, when a `Kill` carried one, is the
             // value the plane, the end event, the log and the task's return carry.
-            let crash = self.drop_owned(cause_reason.as_ref(), &owner, &fields);
+            let crash = self.drop_owned(cause_reason.as_ref(), failed, &owner, &fields);
             // `Stopped` is published once every drop of what the actor owned is
             // done: a waiter of `wait_stopped` finds nothing of the actor's left.
             publish_stopped(&self.status);
@@ -260,11 +261,13 @@ impl<A: Actor> End<A> {
             && ctx.has_end_state()
             && (ctx.monitor_count() != 0 || ctx.link_work())
         {
+            let failure_stands = matches!(pending_exit, Some(StopReason::Failure(_)));
             match Box::pin(monitor_drain(
                 self.actor_slot.get_mut(),
                 ctx,
                 held_lane(&mut self.stop_rx),
                 &self.stop_reason,
+                failure_stands,
                 &self.turn_clock,
                 self.mailbox_slot.mailbox_mut(),
                 self.priority_slot.lane_mut().as_mut(),
@@ -495,6 +498,19 @@ impl<A: Actor> End<A> {
         let _ = owner;
     }
 
+    /// The `handle` turn whose failure is the reason the actor ends with: the
+    /// kind of its message and its number. Read once, after the seal and the
+    /// held answer, when the reason is final: the end event and the crash
+    /// report carry this one value. A `Kill` that outranked the failure, and
+    /// any other reason that is not a `Failure`, names none, whatever turn
+    /// failed before it.
+    fn deciding_turn(&mut self) -> FailedTurn {
+        if !matches!(self.stop_reason, StopReason::Failure(_)) {
+            return FailedTurn::default();
+        }
+        self.ctx_slot.get_mut().failed_turn()
+    }
+
     /// Writes the final reason into the status plane, once: a panic in a
     /// forwarder's drop at the end already made any reason but a `Kill` or a
     /// `Failure` a failure, and the seal's `Kill` is read. Readers of the
@@ -503,13 +519,19 @@ impl<A: Actor> End<A> {
     /// exit signal ends the actor with that signal's reason, returned as the
     /// cause. When this call wrote the reason, the end event follows the
     /// writer, after the name is free and the lane sealed, with no guard held.
+    /// `failed` is the turn [`deciding_turn`](Self::deciding_turn) read, which
+    /// the end event carries.
     /// Returns the cause and the identity fields of the log lines that follow.
-    fn write_reason(&mut self, kill_cause: Option<StopReason>) -> (Option<StopReason>, EndFields) {
+    fn write_reason(
+        &mut self,
+        kill_cause: Option<StopReason>,
+        failed: FailedTurn,
+    ) -> (Option<StopReason>, EndFields) {
         let record = self.ctx_slot.get_mut().stop_lane().abort_record();
         let cause_reason = final_cause(&self.stop_reason, kill_cause);
         let ended_with = cause_reason.as_ref().unwrap_or(&self.stop_reason);
         let ended = write_final_reason(&self.status, ended_with)
-            .then(|| emit_actor_ended(None, record, ended_with))
+            .then(|| emit_actor_ended(None, record, ended_with, failed))
             .flatten();
         let fields = end_fields(ended, record);
         (cause_reason, fields)
@@ -571,10 +593,12 @@ impl<A: Actor> End<A> {
     /// and changes nothing: the reason is final, the end goes on, `Stopped` is
     /// still published, and with the `tracing` feature each panic is logged
     /// once with the actor's id: the first below, a later one where it is
-    /// discarded. `cause` is the cause a `Kill` carried, if any.
+    /// discarded. `cause` is the cause a `Kill` carried, if any, and `failed`
+    /// the turn the end event carried.
     fn drop_owned(
         &mut self,
         cause: Option<&StopReason>,
+        failed: FailedTurn,
         owner: &Owner,
         fields: &EndFields,
     ) -> Option<reports::CrashText> {
@@ -587,6 +611,7 @@ impl<A: Actor> End<A> {
             &self.stop_reason,
             record,
             ctx.debug_ring(),
+            failed,
             &self.turn_clock,
         );
         keep_first_of(&mut late_panic, self.actor_slot.end(), owner);
@@ -741,9 +766,10 @@ pub(crate) fn emit_actor_ended(
     system: Option<&ActorSystem>,
     record: &IncarnationRef,
     reason: &StopReason,
+    failed: FailedTurn,
 ) -> Option<Arc<Identity>> {
     crate::telemetry::with_mode(record, system, |mode| {
-        ended_event(mode, record, system, reason)
+        ended_event(mode, record, system, reason, failed)
     })
     .flatten()
 }
@@ -755,6 +781,7 @@ fn ended_event(
     record: &IncarnationRef,
     system: Option<&ActorSystem>,
     reason: &StopReason,
+    failed: FailedTurn,
 ) -> Option<Arc<Identity>> {
     if !mode.armed(EventKind::ActorEnded) {
         // No sink takes the end: only an identity already recorded is read,
@@ -775,6 +802,8 @@ fn ended_event(
             actor: identity.actor().clone(),
             reason: reason.clone(),
             lifetime: identity.lifetime(),
+            last_message: failed.message,
+            failed_turn: failed.turn,
         }
     });
     Some(identity)

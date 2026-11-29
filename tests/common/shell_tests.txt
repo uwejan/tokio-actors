@@ -35,8 +35,8 @@ src/actor/incarnation/subtree.rs	clock	28	unclassified
 src/actor/incarnation/subtree.rs	proxy	6	unclassified
 src/actor/incarnation/subtree.rs	sleep	12	unclassified
 src/actor/incarnation/subtree.rs	timeout	20	unclassified
-src/actor/incarnation/turn_clock.rs	clock	7	unclassified
-src/actor/incarnation/turn_clock.rs	sleep	1	unclassified
+src/actor/incarnation/turn_clock.rs	clock	9	unclassified
+src/actor/incarnation/turn_clock.rs	sleep	3	unclassified
 src/actor/late_map_panic_tests.rs	proxy	1	unclassified
 src/actor/late_map_panic_tests.rs	sleep	2	unclassified
 src/actor/late_map_panic_tests.rs	timeout	1	unclassified
@@ -251,6 +251,8 @@ tests/mailbox_lanes.rs	proxy	10	unclassified
 tests/mailbox_lanes.rs	timeout	11	unclassified
 tests/mailbox_slot_reserved_for_a_waiting_sender.rs	proxy	5	unclassified
 tests/mailbox_slot_reserved_for_a_waiting_sender.rs	timeout	4	unclassified
+tests/message_kind.rs	clock	6	a snapshot row gives no change signal, so the wait looks again every 5 ms; the busy time is checked against real elapsed time
+tests/message_kind.rs	sleep	2	a snapshot row gives no change signal, so the wait looks again every 5 ms; the busy time is checked against real elapsed time
 tests/messages_dropped_at_the_end_of_an_actor.rs	proxy	2	unclassified
 tests/messages_dropped_at_the_end_of_an_actor.rs	timeout	6	unclassified
 tests/monitor_down.rs	clock	2	unclassified
@@ -471,7 +473,7 @@ tests/system_map_stress.rs	clock	2	unclassified
 tests/system_map_stress.rs	sleep	1	unclassified
 tests/system_monitor.rs	clock	2	unclassified
 tests/system_monitor.rs	sleep	1	unclassified
-tests/system_monitor.rs	timeout	5	unclassified
+tests/system_monitor.rs	timeout	6	unclassified
 tests/system_reactivation.rs	timeout	1	unclassified
 tests/system_shutdown.rs	clock	47	unclassified
 tests/system_shutdown.rs	proxy	1	unclassified

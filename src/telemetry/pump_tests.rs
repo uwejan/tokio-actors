@@ -525,7 +525,7 @@ async fn a_losing_abort_waits_for_the_step() {
     let ended = Arc::new(AtomicBool::new(false));
     let end = EndOnDrop {
         mode: mode.clone(),
-        actor: ActorRef::new_root(id.clone(), 0),
+        actor: ActorRef::new_root(id.clone(), 0, false),
         ended: ended.clone(),
     };
     let task = tokio::spawn(async move {
@@ -668,7 +668,7 @@ async fn carried_drop() {
             &mode,
             SubEntry {
                 id: SubscriptionId(1),
-                watcher: ActorRef::new_root(ActorId::from("w"), 1),
+                watcher: ActorRef::new_root(ActorId::from("w"), 1, false),
                 filter: Filter::new(Scope::System).kinds(KindSet::of(&[EventKind::HelperEnded])),
                 queue: queue.clone(),
             },
@@ -677,7 +677,7 @@ async fn carried_drop() {
             &mode,
             SubEntry {
                 id: SubscriptionId(2),
-                watcher: ActorRef::new_root(ActorId::from("x"), 1),
+                watcher: ActorRef::new_root(ActorId::from("x"), 1, false),
                 filter: Filter::new(Scope::System).kinds(KindSet::of(&[EventKind::KillStep])),
                 queue: other_queue.0.clone(),
             },
@@ -736,6 +736,8 @@ fn actor_ended(actor: &ActorRef) -> TelemetryEvent<'static> {
         actor: actor.clone(),
         reason: StopReason::Graceful,
         lifetime: None,
+        last_message: None,
+        failed_turn: None,
     }
 }
 
@@ -743,8 +745,8 @@ fn actor_ended(actor: &ActorRef) -> TelemetryEvent<'static> {
 /// number of events the path gives up on.
 async fn one_drop_path(path: DropPath, drops: u64) {
     use super::subscription::{self, Filter, Scope, SubEntry, SubQueue, SubscriptionId};
-    let root = ActorRef::new_root(ActorId::from("p"), 1);
-    let subject = ActorRef::new_child(ActorId::from("a"), 1, &root);
+    let root = ActorRef::new_root(ActorId::from("p"), 1, false);
+    let subject = ActorRef::new_child(ActorId::from("a"), 1, &root, false);
     // Held for the whole run, so a system that is meant to live does.
     let live = system();
     let mode = match path {
@@ -791,7 +793,7 @@ async fn one_drop_path(path: DropPath, drops: u64) {
         let watcher_ref = if *watcher == "a" {
             subject.clone()
         } else {
-            ActorRef::new_root(ActorId::from(*watcher), 1)
+            ActorRef::new_root(ActorId::from(*watcher), 1, false)
         };
         subscription::register(
             &mode,
@@ -988,7 +990,7 @@ async fn nested_delivery() {
         &mode,
         SubEntry {
             id: SubscriptionId(1),
-            watcher: ActorRef::new_root(ActorId::from("w"), 1),
+            watcher: ActorRef::new_root(ActorId::from("w"), 1, false),
             filter: Filter::new(Scope::System).kinds(KindSet::of(&[EventKind::HelperEnded])),
             queue: queue.clone(),
         },
@@ -1050,7 +1052,7 @@ async fn queued_at_the_drop() {
             &mode,
             SubEntry {
                 id: SubscriptionId(n as u64 + 1),
-                watcher: ActorRef::new_root(ActorId::from(format!("w{n}")), 1),
+                watcher: ActorRef::new_root(ActorId::from(format!("w{n}")), 1, false),
                 filter: Filter::new(Scope::System).kinds(KindSet::of(&[kind])),
                 queue: queue.clone(),
             },
@@ -1076,7 +1078,7 @@ async fn queued_at_the_drop() {
         &again,
         SubEntry {
             id: SubscriptionId(9),
-            watcher: ActorRef::new_root(ActorId::from("w9"), 1),
+            watcher: ActorRef::new_root(ActorId::from("w9"), 1, false),
             filter: Filter::new(Scope::System).kinds(KindSet::of(&[EventKind::HelperEnded])),
             queue: watcher.clone(),
         },

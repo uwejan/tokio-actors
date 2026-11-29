@@ -194,12 +194,18 @@ impl Drop for AbortReason {
 
 impl AbortReason {
     /// The tail of the drop for a system that takes telemetry events or holds
-    /// an identity: the reason is copied for the end event.
+    /// an identity: the reason is copied for the end event, which names no
+    /// message, since an end written here is no turn's failure.
     #[inline(never)]
     fn write_reason_noted(&self, reason: StopReason) {
         let kept = reason.clone();
         if StatusValue::write_reason(&self.status, reason, false) {
-            emit_actor_ended(None, self.status.abort_record(), &kept);
+            emit_actor_ended(
+                None,
+                self.status.abort_record(),
+                &kept,
+                crate::actor::context::FailedTurn::default(),
+            );
         }
     }
 }
